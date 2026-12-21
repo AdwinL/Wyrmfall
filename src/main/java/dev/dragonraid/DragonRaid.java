@@ -44,6 +44,14 @@ public final class DragonRaid extends JavaPlugin implements Listener {
     private int timeLeft;
     private LocalDateTime lastCheck;
     private long nextEvent;
+    private final Set<UUID> enraged = new HashSet<>();
+    private File lootFile;
+    private YamlConfiguration lootData;
+    private static final List<String> RARITIES = List.of("UNCOMMON", "RARE", "EPIC", "LEGENDARY");
+    static final class Editor implements InventoryHolder {
+        Inventory inv;
+        public Inventory getInventory() { return inv; }
+    }
     private final List<Zombie> horde = new ArrayList<>();
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
     private File pendingFile;
@@ -53,6 +61,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
         saveDefaultConfig();
         pendingFile = new File(getDataFolder(), "pending.yml");
         pending = YamlConfiguration.loadConfiguration(pendingFile);
+        loadLoot();
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getScheduler().runTaskTimer(this, this::tick, 20, 20);
     }
@@ -81,11 +90,18 @@ public final class DragonRaid extends JavaPlugin implements Listener {
     @EventHandler(ignoreCancelled = true)
     public void onHit(EntityDamageByEntityEvent e) {
         Entity victim = e.getEntity() instanceof EnderDragonPart p ? p.getParent() : e.getEntity();
+        boolean storm = tagged(e.getDamager());
+        if (storm && !(victim instanceof LivingEntity) ) { e.setCancelled(true); return; }
+        if (storm && victim instanceof EnderDragon && !(e.getDamager() instanceof Projectile f && f.getShooter() instanceof Player)) {
+            e.setCancelled(true);
+            return;
+        }
+        if (storm && victim instanceof Player) e.setDamage(e.getDamage() * getConfig().getDouble("enrage.damage-multiplier", 1));
         if (victim instanceof Player target && e.getDamager().getPersistentDataContainer().has(new NamespacedKey(this, "horde"))) {
             effect(target, PotionEffectType.POISON, 5, 0);
             effect(target, PotionEffectType.BLINDNESS, 5, 0);
         }
-        if (victim instanceof Player && fromDragon(e.getDamager())) {
+        if (victim instanceof Player && !storm && fromDragon(e.getDamager())) {
             e.setDamage(e.getDamage() * getConfig().getDouble("dragon.damage-multiplier"));
         } else if (victim instanceof EnderDragon d) {
             Entity src = e.getDamager() instanceof Projectile pr && pr.getShooter() instanceof Entity s ? s : e.getDamager();
@@ -93,6 +109,9 @@ public final class DragonRaid extends JavaPlugin implements Listener {
             if (src instanceof Player p)
                 damage.computeIfAbsent(d.getUniqueId(), k -> new HashMap<>())
                       .merge(p.getUniqueId(), Math.min(e.getFinalDamage(), d.getHealth()), Double::sum);
+            double left = d.getHealth() - e.getFinalDamage();
+            if (left > 0 && left <= d.getAttribute(Attribute.MAX_HEALTH).getValue() * getConfig().getDouble("enrage.health-percent") / 100)
+                enrage(d);
         }
     }
 
@@ -193,31 +212,145 @@ public final class DragonRaid extends JavaPlugin implements Listener {
         }
     }
 
+    private static NamedTextColor color(String rarity) {
+        return switch (rarity) {
+            case "LEGENDARY" -> NamedTextColor.GOLD;
+            case "EPIC" -> NamedTextColor.DARK_PURPLE;
+            case "RARE" -> NamedTextColor.BLUE;
+            default -> NamedTextColor.GREEN;
+        };
+    }
+
+    // first run: turn the config.yml loot list into loot.yml
+    private void loadLoot() {
+        lootFile = new File(getDataFolder(), "loot.yml");
+        lootData = YamlConfiguration.loadConfiguration(lootFile);
+        if (lootFile.exists()) return;
+        var enchants = RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT);
+        List<Map<?, ?>> list = new ArrayList<>();
+        for (Map<?, ?> m : getConfig().getMapList("loot")) {
+            String rarity = String.valueOf(m.get("rarity"));
+            ItemStack item = icon(Material.valueOf((String) m.get("material")), text((String) m.get("name"), color(rarity)),
+                    text(rarity, color(rarity)), text(m.get("lore") == null ? "" : (String) m.get("lore"), NamedTextColor.YELLOW));
+            if (m.get("amount") instanceof Number n) item.setAmount(n.intValue());
+            if (m.get("enchants") instanceof Map<?, ?> ench)
+                ench.forEach((k, v) -> item.addUnsafeEnchantment(
+                        enchants.get(NamespacedKey.minecraft((String) k)), ((Number) v).intValue()));
+            list.add(entry(item, ((Number) m.get("chance")).intValue(), rarity));
+        }
+        saveLoot(list);
+    }
+
+    private static Map<String, Object> entry(ItemStack item, int chance, String rarity) {
+        return new LinkedHashMap<>(Map.of("item", item, "chance", chance, "rarity", rarity));
+    }
+
+    private List<Map<String, Object>> lootList() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (Map<?, ?> m : lootData.getMapList("items"))
+            list.add(entry((ItemStack) m.get("item"), ((Number) m.get("chance")).intValue(), (String) m.get("rarity")));
+        return list;
+    }
+
+    private void saveLoot(List<Map<String, Object>> list) {
+        lootData.set("items", list);
+        try { lootData.save(lootFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
+    }
+
     private void rollLoot() {
         drops.clear();
-        var table = new ArrayList<>(getConfig().getMapList("loot"));
+        var table = lootList();
         Collections.shuffle(table);
-        var enchants = RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT);
-        for (Map<?, ?> m : table) {
+        for (var m : table) {
             if (drops.size() >= Math.min(4, getConfig().getInt("max-drops"))) break;
-            if (ThreadLocalRandom.current().nextDouble(100) >= ((Number) m.get("chance")).doubleValue()) continue;
+            if (ThreadLocalRandom.current().nextInt(100) >= (int) m.get("chance")) continue;
             Drop drop = new Drop();
-            String rarity = String.valueOf(m.get("rarity"));
-            drop.color = switch (rarity) {
-                case "LEGENDARY" -> NamedTextColor.GOLD;
-                case "EPIC" -> NamedTextColor.DARK_PURPLE;
-                case "RARE" -> NamedTextColor.BLUE;
-                default -> NamedTextColor.GREEN;
-            };
-            int amount = m.get("amount") instanceof Number n ? n.intValue() : 1;
-            drop.item = icon(Material.valueOf((String) m.get("material")), text((String) m.get("name"), drop.color),
-                    text(rarity, drop.color), text(m.get("lore") == null ? "" : (String) m.get("lore"), NamedTextColor.YELLOW));
-            drop.item.setAmount(amount);
-            if (m.get("enchants") instanceof Map<?, ?> list)
-                list.forEach((k, v) -> drop.item.addUnsafeEnchantment(
-                        enchants.get(NamespacedKey.minecraft((String) k)), ((Number) v).intValue()));
+            drop.item = ((ItemStack) m.get("item")).clone();
+            drop.color = color((String) m.get("rarity"));
             drops.add(drop);
         }
+    }
+
+    // ---------- loot editor ----------
+    private void drawEditor(Inventory inv) {
+        inv.clear();
+        var list = lootList();
+        for (int i = 0; i < Math.min(45, list.size()); i++) {
+            var m = list.get(i);
+            ItemStack view = ((ItemStack) m.get("item")).clone();
+            ItemMeta meta = view.getItemMeta();
+            List<Component> lore = new ArrayList<>(meta.hasLore() ? meta.lore() : List.of());
+            lore.add(text("Chance: " + m.get("chance") + "%  Rarity: " + m.get("rarity"), color((String) m.get("rarity"))));
+            lore.add(text("Left/Right: chance +5/-5", NamedTextColor.GRAY));
+            lore.add(text("Shift-click: rarity   Press Q: remove", NamedTextColor.GRAY));
+            meta.lore(lore);
+            view.setItemMeta(meta);
+            inv.setItem(i, view);
+        }
+        inv.setItem(49, icon(Material.BOOK, text("Click an item in your inventory to add it", NamedTextColor.AQUA)));
+    }
+
+    @EventHandler public void onEdit(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof Editor ed)) return;
+        e.setCancelled(true);
+        if (!e.getWhoClicked().hasPermission("dragonraid.admin")) return;
+        var list = lootList();
+        int slot = e.getRawSlot();
+        ItemStack clicked = e.getCurrentItem();
+        if (slot >= 54) {
+            if (clicked == null || clicked.getType().isAir()) return;
+            if (list.size() >= 45) { e.getWhoClicked().sendMessage("Loot table is full (45)."); return; }
+            list.add(entry(clicked.clone(), 50, "RARE"));
+        } else if (slot >= 0 && slot < Math.min(45, list.size())) {
+            var m = list.get(slot);
+            ClickType click = e.getClick();
+            if (click == ClickType.DROP || click == ClickType.CONTROL_DROP) list.remove(slot);
+            else if (click.isShiftClick()) m.put("rarity", RARITIES.get((RARITIES.indexOf(m.get("rarity")) + 1) % 4));
+            else if (click.isLeftClick()) m.put("chance", Math.min(100, (int) m.get("chance") + 5));
+            else if (click.isRightClick()) m.put("chance", Math.max(0, (int) m.get("chance") - 5));
+        } else return;
+        saveLoot(list);
+        drawEditor(ed.inv);
+    }
+
+    // ---------- enrage ----------
+    private boolean tagged(Entity e) {
+        return e.getPersistentDataContainer().has(new NamespacedKey(this, "storm"));
+    }
+
+    private void enrage(EnderDragon d) {
+        if (!enraged.add(d.getUniqueId())) return;
+        for (Player p : d.getWorld().getPlayers()) {
+            p.showTitle(Title.title(text("ENRAGED", NamedTextColor.DARK_RED), text("The sky is burning!", NamedTextColor.RED)));
+            p.playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 2f, 0.6f);
+        }
+        getServer().getScheduler().runTaskTimer(this, task -> {
+            if (!d.isValid() || d.isDead()) { enraged.remove(d.getUniqueId()); task.cancel(); return; }
+            List<Player> targets = fighters(d);
+            if (targets.isEmpty()) return;
+            var random = ThreadLocalRandom.current();
+            for (int i = 0; i < getConfig().getInt("enrage.fireballs-per-volley"); i++) {
+                var dir = i % 3 == 0
+                        ? targets.get(random.nextInt(targets.size())).getLocation().toVector().subtract(d.getLocation().toVector())
+                        : new org.bukkit.util.Vector(random.nextDouble(-1, 1), random.nextDouble(-1, 0.3), random.nextDouble(-1, 1));
+                if (dir.lengthSquared() < 0.01) continue;
+                dir.normalize();
+                Class<? extends Fireball> type = i % 4 == 1 ? DragonFireball.class : LargeFireball.class;
+                Fireball ball = d.getWorld().spawn(d.getLocation().add(dir.clone().multiply(7)), type, f -> {
+                    f.setShooter(d);
+                    f.setDirection(dir);
+                    f.setYield(2f);
+                    f.setIsIncendiary(false);
+                    f.setPersistent(false);
+                    f.getPersistentDataContainer().set(new NamespacedKey(this, "storm"), PersistentDataType.BOOLEAN, true);
+                });
+                getServer().getScheduler().runTaskLater(this, ball::remove, 20L * 8);
+            }
+        }, 40, Math.max(2, getConfig().getInt("enrage.interval-ticks")));
+    }
+
+    @EventHandler public void onExplode(EntityExplodeEvent e) {
+        if (tagged(e.getEntity()) && !getConfig().getBoolean("enrage.break-blocks")) e.blockList().clear();
     }
 
     // ---------- window ----------
@@ -272,7 +405,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor) e.setCancelled(true);
     }
 
     private void tick() {
@@ -299,7 +432,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
                 if (roll > high) { high = roll; winner = v.getKey(); } // tie: first roller keeps it
             }
             d.result = winner == null ? "Everyone passed" : name(winner) + " won with " + high;
-            announce(d.item.getItemMeta().displayName().append(text(": " + d.result, d.color)));
+            announce(d.item.effectiveName().append(text(": " + d.result, d.color)));
             if (winner != null) give(winner, d.item.clone());
         }
         refresh();
@@ -399,6 +532,14 @@ public final class DragonRaid extends JavaPlugin implements Listener {
                 for (World w : Bukkit.getWorlds())
                     for (EnderDragon d : w.getEntitiesByClass(EnderDragon.class)) startRoll(d);
                 s.sendMessage("Event roll requested (players must have hit the dragon).");
+            }
+            case "loot" -> {
+                if (s instanceof Player p) {
+                    Editor ed = new Editor();
+                    ed.inv = Bukkit.createInventory(ed, 54, text("Loot Editor", NamedTextColor.DARK_RED));
+                    drawEditor(ed.inv);
+                    p.openInventory(ed.inv);
+                }
             }
             case "reload" -> { reloadConfig(); s.sendMessage("Config reloaded."); }
             default -> { return false; }

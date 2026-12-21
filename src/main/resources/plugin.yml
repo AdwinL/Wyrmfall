@@ -7,7 +7,7 @@ commands:
     description: Reopen the dragon loot window
   dragonraid:
     description: Manage dragon spawn times
-    usage: /dragonraid <add|remove|list|spawn|event|reload> [HH:mm]
+    usage: /dragonraid <add|remove|list|spawn|event|loot|reload> [HH:mm]
     permission: dragonraid.admin
 permissions:
   dragonraid.admin:
