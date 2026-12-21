@@ -22,7 +22,7 @@ events:
   zombies: 10
 enrage:
   health-percent: 10
-  fireballs-per-volley: 12
-  interval-ticks: 10        # 20 ticks = 1 second; lower is wilder
-  damage-multiplier: 1.0
+  fireballs-per-volley: 6
+  interval-ticks: 20        # 20 ticks = 1 second; lower is wilder
+  damage-multiplier: 0.7
   break-blocks: false

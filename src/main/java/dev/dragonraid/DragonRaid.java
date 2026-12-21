@@ -52,7 +52,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
         Inventory inv;
         public Inventory getInventory() { return inv; }
     }
-    private final List<Zombie> horde = new ArrayList<>();
+    private final List<Mob> horde = new ArrayList<>();
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
     private File pendingFile;
     private YamlConfiguration pending;
@@ -130,8 +130,10 @@ public final class DragonRaid extends JavaPlugin implements Listener {
     private void startRoll(EnderDragon d) {
         if (fighters(d).isEmpty()) return;
         nextEvent = System.currentTimeMillis() + getConfig().getInt("events.cooldown-seconds") * 1000L;
-        String[] names = {"WITHER CURSE", "ZOMBIE HORDE", "VOID GRAVITY"};
-        NamedTextColor[] colors = {NamedTextColor.DARK_GRAY, NamedTextColor.DARK_GREEN, NamedTextColor.LIGHT_PURPLE};
+        String[] names = {"WITHER CURSE", "ZOMBIE HORDE", "VOID GRAVITY", "LIGHTNING STORM", "HEAVY GRAVITY", "DRAGON'S MENDING",
+                "VOID MIST", "BLESSING OF THE END", "ENDERMAN AMBUSH", "ENDER WARP"};
+        NamedTextColor[] colors = {NamedTextColor.DARK_GRAY, NamedTextColor.DARK_GREEN, NamedTextColor.LIGHT_PURPLE, NamedTextColor.YELLOW,
+                NamedTextColor.GRAY, NamedTextColor.RED, NamedTextColor.BLACK, NamedTextColor.AQUA, NamedTextColor.DARK_PURPLE, NamedTextColor.LIGHT_PURPLE};
         int pick = ThreadLocalRandom.current().nextInt(names.length);
         int[] step = {0};
         getServer().getScheduler().runTaskTimer(this, task -> {
@@ -140,7 +142,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
             int shown = last ? pick : step[0] % names.length;
             for (Player p : fighters(d)) {
                 p.showTitle(Title.title(text(names[shown], colors[shown]),
-                        text(last ? "The dragon's wrath!" : "Rolling...", NamedTextColor.GRAY)));
+                        text(last ? "Fate has decided!" : "Rolling...", NamedTextColor.GRAY)));
                 p.playSound(p.getLocation(), last ? Sound.ENTITY_ENDER_DRAGON_GROWL : Sound.UI_BUTTON_CLICK, 1f, 1f);
             }
             if (last) { task.cancel(); runEvent(d, pick); }
@@ -150,12 +152,54 @@ public final class DragonRaid extends JavaPlugin implements Listener {
 
     private void runEvent(EnderDragon d, int pick) {
         List<Player> players = fighters(d);
-        if (pick == 0) players.forEach(p -> effect(p, PotionEffectType.WITHER, 15, 0));
-        else if (pick == 1) spawnHorde(d);
-        else players.forEach(p -> {
-            effect(p, PotionEffectType.LEVITATION, 3, 1);
-            effect(p, PotionEffectType.SLOW_FALLING, 12, 0);
-        });
+        World w = d.getWorld();
+        var random = ThreadLocalRandom.current();
+        switch (pick) {
+            case 0 -> players.forEach(p -> effect(p, PotionEffectType.WITHER, 15, 0));
+            case 1 -> spawnHorde(d);
+            case 2 -> players.forEach(p -> {
+                effect(p, PotionEffectType.LEVITATION, 3, 1);
+                effect(p, PotionEffectType.SLOW_FALLING, 12, 0);
+            });
+            case 3 -> players.forEach(p -> {
+                for (int i = 0; i < 3; i++)
+                    getServer().getScheduler().runTaskLater(this, () ->
+                            w.strikeLightning(p.getLocation().add(random.nextDouble(-4, 4), 0, random.nextDouble(-4, 4))), 20L * i);
+            });
+            case 4 -> players.forEach(p -> effect(p, PotionEffectType.SLOWNESS, 8, 1));
+            case 5 -> {
+                var max = d.getAttribute(Attribute.MAX_HEALTH).getValue();
+                if (!enraged.contains(d.getUniqueId())) d.setHealth(Math.min(max, d.getHealth() + max * 0.03));
+                players.forEach(p -> p.sendMessage(text("The dragon heals itself!", NamedTextColor.RED)));
+            }
+            case 6 -> players.forEach(p -> effect(p, PotionEffectType.DARKNESS, 10, 0));
+            case 7 -> players.forEach(p -> {
+                effect(p, PotionEffectType.REGENERATION, 10, 1);
+                effect(p, PotionEffectType.SPEED, 10, 0);
+            });
+            case 8 -> {
+                clearHorde();
+                Player victim = players.get(random.nextInt(players.size()));
+                for (int i = 0; i < 4; i++) {
+                    double angle = Math.PI / 2 * i;
+                    int x = (int) Math.round(victim.getX() + 5 * Math.cos(angle));
+                    int z = (int) Math.round(victim.getZ() + 5 * Math.sin(angle));
+                    int y = w.getHighestBlockYAt(x, z);
+                    if (y <= w.getMinHeight()) continue;
+                    horde.add(w.spawn(new Location(w, x + 0.5, y + 1, z + 0.5), Enderman.class, mob -> {
+                        mob.setPersistent(false);
+                        mob.setTarget(victim);
+                    }));
+                }
+                getServer().getScheduler().runTaskLater(this, this::clearHorde, 20L * 30);
+            }
+            default -> {
+                if (players.size() < 2) { players.forEach(p -> effect(p, PotionEffectType.SPEED, 8, 1)); return; }
+                List<Location> spots = new ArrayList<>(players.stream().map(Player::getLocation).toList());
+                Collections.rotate(spots, 1);
+                for (int i = 0; i < players.size(); i++) players.get(i).teleport(spots.get(i));
+            }
+        }
     }
 
     private void spawnHorde(EnderDragon d) {
@@ -330,7 +374,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
             if (targets.isEmpty()) return;
             var random = ThreadLocalRandom.current();
             for (int i = 0; i < getConfig().getInt("enrage.fireballs-per-volley"); i++) {
-                var dir = i % 3 == 0
+                var dir = i % 4 == 0
                         ? targets.get(random.nextInt(targets.size())).getLocation().toVector().subtract(d.getLocation().toVector())
                         : new org.bukkit.util.Vector(random.nextDouble(-1, 1), random.nextDouble(-1, 0.3), random.nextDouble(-1, 1));
                 if (dir.lengthSquared() < 0.01) continue;
@@ -344,9 +388,9 @@ public final class DragonRaid extends JavaPlugin implements Listener {
                     f.setPersistent(false);
                     f.getPersistentDataContainer().set(new NamespacedKey(this, "storm"), PersistentDataType.BOOLEAN, true);
                 });
-                getServer().getScheduler().runTaskLater(this, ball::remove, 20L * 8);
+                getServer().getScheduler().runTaskLater(this, ball::remove, 20L * 6);
             }
-        }, 40, Math.max(2, getConfig().getInt("enrage.interval-ticks")));
+        }, 60, Math.max(2, getConfig().getInt("enrage.interval-ticks")));
     }
 
     @EventHandler public void onExplode(EntityExplodeEvent e) {
