@@ -1,0 +1,14 @@
+name: DragonRaid
+version: 1.0.0
+main: dev.dragonraid.DragonRaid
+api-version: '26.3'
+commands:
+  dloot:
+    description: Reopen the dragon loot window
+  dragonraid:
+    description: Manage dragon spawn times
+    usage: /dragonraid <add|remove|list|spawn|event|reload> [HH:mm]
+    permission: dragonraid.admin
+permissions:
+  dragonraid.admin:
+    default: op

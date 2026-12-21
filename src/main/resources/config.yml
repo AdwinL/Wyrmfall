@@ -1,0 +1,22 @@
+dragon:
+  name: "<dark_purple><bold>Ancient Ender Dragon"
+  health: 1000            # vanilla is 200; default server cap is 1024
+  damage-multiplier: 2.0  # damage the dragon DEALS
+  damage-taken: 0.5       # below 1.0 = tankier dragon
+roll-seconds: 45
+max-drops: 4              # window fits 4
+loot:
+  - {material: NETHERITE_SWORD, rarity: LEGENDARY, chance: 10, name: "Fang of the End", lore: "Still warm.", enchants: {sharpness: 6, looting: 3}}
+  - {material: ELYTRA, rarity: EPIC, chance: 35, name: "Voidwing", enchants: {unbreaking: 3}}
+  - {material: DIAMOND_CHESTPLATE, rarity: EPIC, chance: 40, name: "Dragonscale Vest", enchants: {protection: 5}}
+  - {material: BOW, rarity: RARE, chance: 50, name: "Endstalker Bow", enchants: {power: 5}}
+  - {material: DRAGON_BREATH, rarity: UNCOMMON, chance: 100, amount: 8, name: "Essence of the Wyrm"}
+  - {material: DIAMOND, rarity: RARE, chance: 100, amount: 12, name: "Hoard Diamonds"}
+schedule:
+  timezone: server        # or an ID such as "Asia/Makassar" or "UTC"
+  times: ["20:00"]        # 24-hour HH:mm, daily
+  warn-minutes: [10, 1]
+events:
+  chance: 100             # % chance when the dragon perches
+  cooldown-seconds: 45
+  zombies: 10
