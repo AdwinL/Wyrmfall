@@ -227,7 +227,7 @@ public final class DragonRaid extends JavaPlugin implements Listener {
         lootData = YamlConfiguration.loadConfiguration(lootFile);
         if (lootFile.exists()) return;
         var enchants = RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT);
-        List<Map<?, ?>> list = new ArrayList<>();
+        List<Map<String, Object>> list = new ArrayList<>();
         for (Map<?, ?> m : getConfig().getMapList("loot")) {
             String rarity = String.valueOf(m.get("rarity"));
             ItemStack item = icon(Material.valueOf((String) m.get("material")), text((String) m.get("name"), color(rarity)),
