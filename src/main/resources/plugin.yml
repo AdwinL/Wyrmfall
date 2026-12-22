@@ -1,16 +1,16 @@
-name: DragonRaid
+name: Wyrmfall
 version: 1.0.0
-main: dev.dragonraid.DragonRaid
+main: dev.wyrmfall.Wyrmfall
 api-version: '26.3'
 commands:
+  wyrmfall:
+    description: Wyrmfall main command (help and admin tools)
+    aliases: [wf, dragonraid]
+    usage: /wyrmfall help
   fragment:
-    description: Open the fragment in your hand
+    description: Open your fragments
   dloot:
     description: Reopen the dragon loot window
-  dragonraid:
-    description: Manage dragon spawn times
-    usage: /dragonraid <add|remove|list|spawn|event|loot|fragloot|totem|fragment|reload> [HH:mm]
-    permission: dragonraid.admin
 permissions:
-  dragonraid.admin:
+  wyrmfall.admin:
     default: op

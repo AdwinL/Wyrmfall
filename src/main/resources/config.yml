@@ -21,11 +21,16 @@ events:
   cooldown-seconds: 45
   zombies: 10
 enrage:
-  health-percent: 10
+  health-percent: 20
   fireballs-per-volley: 6
   interval-ticks: 20        # 20 ticks = 1 second; lower is wilder
   damage-multiplier: 0.7
   break-blocks: false
+  crystals: 3                  # healing crystals the players must break
+  crystal-heal-percent: 0.4    # % of max health healed per second, per crystal
+  crystal-respawn-seconds: 40  # after all are broken
+  meteor-interval-seconds: 12
+  meteor-max: 5                # meteors per volley (one per targeted player)
 totem:
   chance-per-chunk: 0.002   # per newly generated chunk
   min-distance: 300
