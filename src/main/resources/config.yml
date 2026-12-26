@@ -36,6 +36,7 @@ totem:
   chance-per-chunk: 0.002   # per newly generated chunk
   min-distance: 300
   waves: 3
+  hologram: true            # floating text above totems
   mobs-base: 4
   health-multiplier: 2.0
   boss-health-multiplier: 6.0
@@ -84,6 +85,7 @@ scaling:
 boss-totem:
   enabled: true
   min-distance: 96
+  include-existing: true     # also scan chunks generated before this plugin (needs players to load them)
   cooldown-seconds: 3600
   base-health: 200           # at reference power, one player, max 1024
   adds-base: 4

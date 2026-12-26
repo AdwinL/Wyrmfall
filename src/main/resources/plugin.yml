@@ -1,5 +1,5 @@
 name: Wyrmfall
-version: 1.1.0
+version: ${version}
 main: dev.wyrmfall.Wyrmfall
 api-version: '26.3'
 softdepend: [AdvancedEnchantments]

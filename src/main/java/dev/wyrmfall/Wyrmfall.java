@@ -62,7 +62,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private File fragFile;
     private final List<EnderCrystal> crystals = new ArrayList<>();
     private final Set<String> bossTotems = new HashSet<>();
+    private final Map<String, UUID> holos = new HashMap<>();
+    private final Map<String, Component> holoText = new HashMap<>();
     private final Set<String> seenStructures = new HashSet<>();
+    private final Map<String, Boolean> rolled = new HashMap<>();
     private final Map<UUID, Stats> stats = new HashMap<>();
     private File statsFile;
     private boolean statsDirty, warnedAE;
@@ -116,7 +119,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         getServer().getScheduler().runTaskTimer(this, this::tick, 20, 20);
     }
 
-    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); clearHorde(); saveStats(); if (timeLeft > 0) resolve(); }
+    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); holos.values().forEach(id -> { Entity ent = Bukkit.getEntity(id); if (ent != null) ent.remove(); });
+        clearHorde(); saveStats(); if (timeLeft > 0) resolve(); }
 
     // ---------- dragon stats ----------
     @EventHandler public void onAdd(EntityAddToWorldEvent e) {
@@ -375,6 +379,51 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------- floating text above totems ----------
+    private void tickHolograms() {
+        if (!getConfig().getBoolean("totem.hologram", true)) return;
+        for (String key : totems.keySet()) {
+            String[] a = key.split(",");
+            World w = Bukkit.getWorld(a[0]);
+            if (w == null) continue;
+            int x = Integer.parseInt(a[1]), y = Integer.parseInt(a[2]), z = Integer.parseInt(a[3]);
+            if (!w.isChunkLoaded(x >> 4, z >> 4)) continue;
+            Entity existing = holos.get(key) == null ? null : Bukkit.getEntity(holos.get(key));
+            TextDisplay td = existing instanceof TextDisplay t && t.isValid() ? t : null;
+            if (td == null) {
+                td = w.spawn(new Location(w, x + 0.5, y + 2.7, z + 0.5), TextDisplay.class, d -> {
+                    d.setPersistent(false); // recreated automatically, so it never duplicates
+                    d.setBillboard(Display.Billboard.CENTER);
+                    d.setBackgroundColor(Color.fromARGB(0, 0, 0, 0));
+                    d.setShadowed(true);
+                });
+                holos.put(key, td.getUniqueId());
+                holoText.remove(key);
+            }
+            Component label = holoLines(key);
+            if (!label.equals(holoText.get(key))) { td.text(label); holoText.put(key, label); }
+        }
+    }
+
+    private Component holoLines(String key) {
+        boolean boss = bossTotems.contains(key);
+        Component title = text(boss ? "BOSS TOTEM" : "Cursed Totem", boss ? NamedTextColor.GOLD : NamedTextColor.DARK_PURPLE)
+                .decoration(TextDecoration.BOLD, true);
+        Encounter en = encounters.get(key);
+        long left = totems.get(key) - System.currentTimeMillis();
+        Component status;
+        if (en != null) status = text(boss ? "The boss is awake!" : "Wave " + en.wave + "/" + getConfig().getInt("totem.waves"), NamedTextColor.RED);
+        else if (left > 0) status = text("Dormant: " + left / 60000 + "m " + left / 1000 % 60 + "s", NamedTextColor.GRAY);
+        else status = text("Right-click to awaken", NamedTextColor.GREEN);
+        return title.append(Component.newline()).append(status);
+    }
+
+    private void removeHolo(String key) {
+        UUID id = holos.remove(key);
+        holoText.remove(key);
+        if (id != null) { Entity ent = Bukkit.getEntity(id); if (ent != null) ent.remove(); }
+    }
+
     // ---------- power level ----------
     private static double attr(Player p, Attribute a, double def) {
         var i = p.getAttribute(a);
@@ -585,20 +634,30 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- boss totems in vanilla structures ----------
     @EventHandler public void onChunkStructures(ChunkLoadEvent e) {
-        if (!e.isNewChunk() || !getConfig().getBoolean("boss-totem.enabled")) return;
+        if (!getConfig().getBoolean("boss-totem.enabled")) return;
+        if (!getConfig().getBoolean("boss-totem.include-existing") && !e.isNewChunk()) return;
         ConfigurationSection chances = getConfig().getConfigurationSection("boss-totem.structures");
         if (chances == null) return;
-        World w = e.getWorld();
         Chunk chunk = e.getChunk();
+        NamespacedKey flag = new NamespacedKey(this, "scanned");
+        if (chunk.getPersistentDataContainer().has(flag)) return;
+        chunk.getPersistentDataContainer().set(flag, PersistentDataType.BOOLEAN, true);
+        World w = e.getWorld();
         for (GeneratedStructure gs : chunk.getStructures()) {
             String id = gs.getStructure().getKey().toString();
             if (!chances.contains(id)) continue;
             BoundingBox box = gs.getBoundingBox();
-            if (!seenStructures.add(id + "@" + box.getMinX() + "," + box.getMinY() + "," + box.getMinZ())) continue;
-            if (ThreadLocalRandom.current().nextDouble(100) >= chances.getDouble(id)) continue;
-            if (nearBoss(w, box.getCenterX(), box.getCenterZ(), getConfig().getInt("boss-totem.min-distance"))) continue;
-            getServer().getScheduler().runTask(this, () -> placeBossTotem(w, chunk, gs));
+            String sk = id + "@" + box.getMinX() + "," + box.getMinY() + "," + box.getMinZ();
+            if (seenStructures.contains(sk)) continue;
+            // the chance is rolled once per structure; placement is retried in every chunk of it until a spot is found
+            if (!rolled.computeIfAbsent(sk, k -> ThreadLocalRandom.current().nextDouble(100) < chances.getDouble(id))) continue;
+            getServer().getScheduler().runTask(this, () -> placeBossTotem(w, chunk, gs, sk));
         }
+    }
+
+    private static double totemDistance(Player p, String key) {
+        String[] a = key.split(",");
+        return Math.hypot(p.getX() - Integer.parseInt(a[1]), p.getZ() - Integer.parseInt(a[3]));
     }
 
     private boolean nearBoss(World w, double x, double z, int dist) {
@@ -609,25 +668,35 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         return false;
     }
 
-    private void placeBossTotem(World w, Chunk chunk, GeneratedStructure gs) {
+    private void placeBossTotem(World w, Chunk chunk, GeneratedStructure gs, String sk) {
+        if (seenStructures.contains(sk)) return;
+        BoundingBox whole = gs.getBoundingBox();
+        if (nearBoss(w, whole.getCenterX(), whole.getCenterZ(), getConfig().getInt("boss-totem.min-distance"))) { seenStructures.add(sk); return; }
+        int cx0 = chunk.getX() * 16, cz0 = chunk.getZ() * 16;
         List<BoundingBox> boxes = new ArrayList<>();
-        gs.getPieces().forEach(pc -> boxes.add(pc.getBoundingBox()));
-        if (boxes.isEmpty()) boxes.add(gs.getBoundingBox());
+        for (var pc : gs.getPieces()) {
+            BoundingBox b = pc.getBoundingBox();
+            if (b.getMaxX() > cx0 && b.getMinX() < cx0 + 16 && b.getMaxZ() > cz0 && b.getMinZ() < cz0 + 16) boxes.add(b);
+        }
         Collections.shuffle(boxes);
-        for (BoundingBox box : boxes.subList(0, Math.min(12, boxes.size()))) {
-            Location spot = findSpot(w, box, chunk.getX() * 16, chunk.getZ() * 16);
-            if (spot != null) { buildBossTotem(w, spot.getBlockX(), spot.getBlockY(), spot.getBlockZ()); return; }
+        for (BoundingBox box : boxes.subList(0, Math.min(20, boxes.size()))) {
+            Location spot = findSpot(w, box, cx0, cz0);
+            if (spot == null) continue;
+            buildBossTotem(w, spot.getBlockX(), spot.getBlockY(), spot.getBlockZ());
+            seenStructures.add(sk);
+            getLogger().info("Boss totem placed in " + gs.getStructure().getKey() + " at " + spot.getBlockX() + " " + spot.getBlockY() + " " + spot.getBlockZ());
+            return;
         }
     }
 
-    // a floor with a 3x3x3 open space above it, inside the box and inside this chunk
+    // a solid floor with open space above and around it, inside the box and inside this chunk
     private Location findSpot(World w, BoundingBox box, int cx0, int cz0) {
         int x0 = (int) Math.max(box.getMinX(), cx0 + 1), x1 = (int) Math.min(box.getMaxX() - 1, cx0 + 14);
         int z0 = (int) Math.max(box.getMinZ(), cz0 + 1), z1 = (int) Math.min(box.getMaxZ() - 1, cz0 + 14);
         if (x1 < x0 || z1 < z0) return null;
         int y0 = Math.max(w.getMinHeight() + 1, (int) box.getMinY()), y1 = Math.min(w.getMaxHeight() - 4, (int) box.getMaxY());
         var random = ThreadLocalRandom.current();
-        for (int t = 0; t < 25; t++) {
+        for (int t = 0; t < 60; t++) {
             int x = random.nextInt(x0, x1 + 1), z = random.nextInt(z0, z1 + 1);
             for (int y = y0; y <= y1; y++)
                 if (w.getBlockAt(x, y - 1, z).getType().isSolid() && openAbove(w, x, y, z)) return new Location(w, x, y, z);
@@ -636,14 +705,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     private boolean openAbove(World w, int x, int y, int z) {
-        for (int dx = -1; dx <= 1; dx++)
-            for (int dz = -1; dz <= 1; dz++)
-                for (int dy = 0; dy <= 2; dy++) {
-                    Block b = w.getBlockAt(x + dx, y + dy, z + dz);
-                    if (!b.isPassable() || b.isLiquid()) return false;
-                }
+        for (int dy = 0; dy <= 2; dy++) if (!free(w.getBlockAt(x, y + dy, z))) return false;
+        for (int dy = 0; dy <= 1; dy++)
+            for (int[] o : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+                if (!free(w.getBlockAt(x + o[0], y + dy, z + o[1]))) return false;
         return true;
     }
+
+    private static boolean free(Block b) { return b.isPassable() && !b.isLiquid(); }
 
     private void buildBossTotem(World w, int x, int y, int z) {
         for (int dx = -1; dx <= 1; dx++)
@@ -1111,6 +1180,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (!e.getPlayer().hasPermission("wyrmfall.admin")) { e.setCancelled(true); return; }
         totems.remove(key);
         bossTotems.remove(key);
+        removeHolo(key);
         saveTotems();
     }
 
@@ -1341,6 +1411,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     private void tick() {
         tickTotems();
+        tickHolograms();
         tickStats();
         checkSchedule();
         if (timeLeft <= 0) return;
@@ -1494,6 +1565,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Builds a ruin with a totem at your position. Natural ruins only appear in newly generated chunks, so use this to test or place one by hand.", "/wyrmfall totem", true);
         h("bosstotem", "/wyrmfall bosstotem", "Build a boss totem in front of you",
                 "Builds a boss totem two blocks in front of you. Natural boss totems appear inside vanilla structures such as strongholds, pyramids and villages.", "/wyrmfall bosstotem", true);
+        h("locate", "/wyrmfall locate", "List the nearest totems",
+                "Lists the 5 nearest totems in your world with their coordinates and whether they are boss totems or ruin totems.", "/wyrmfall locate", true);
         h("give", "/wyrmfall give <end|dragon> [amount]", "Give yourself fragments", "Gives you Fragments of the End or the Dragon for testing.", "/wyrmfall give dragon 3", true);
         h("reload", "/wyrmfall reload", "Reload config.yml", "Reloads config.yml. Loot tables are saved in loot.yml and fragloot.yml and are edited in game.", "/wyrmfall reload", true);
     }
@@ -1538,7 +1611,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         List<String> options = new ArrayList<>();
         if (args.length == 1) {
             options.add("help");
-            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "give", "reload"));
+            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "locate", "give", "reload"));
         } else if (args.length == 2 && args[0].equalsIgnoreCase("help")) {
             options.add("guide");
             HELP.forEach((k, v) -> { if (admin || !v.admin()) options.add(k); });
@@ -1626,6 +1699,18 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     Location at = p.getLocation().add(p.getLocation().getDirection().setY(0).normalize().multiply(2));
                     buildBossTotem(p.getWorld(), at.getBlockX(), at.getBlockY(), at.getBlockZ());
                     s.sendMessage("Boss totem built.");
+                }
+            }
+            case "locate" -> {
+                if (s instanceof Player p) {
+                    List<String> keys = totems.keySet().stream().filter(k -> k.startsWith(p.getWorld().getName() + ","))
+                            .sorted(Comparator.comparingDouble(k -> totemDistance(p, k))).limit(5).toList();
+                    if (keys.isEmpty()) s.sendMessage("No totems in this world yet.");
+                    for (String k : keys) {
+                        String[] a = k.split(",");
+                        s.sendMessage((bossTotems.contains(k) ? "Boss totem" : "Ruin totem") + " at " + a[1] + " " + a[2] + " " + a[3]
+                                + " (" + Math.round(totemDistance(p, k)) + " blocks away)");
+                    }
                 }
             }
             case "reload" -> { reloadConfig(); s.sendMessage("Config reloaded."); }
