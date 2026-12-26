@@ -1,7 +1,8 @@
 name: Wyrmfall
-version: 1.0.0
+version: 1.1.0
 main: dev.wyrmfall.Wyrmfall
 api-version: '26.3'
+softdepend: [AdvancedEnchantments]
 commands:
   wyrmfall:
     description: Wyrmfall main command (help and admin tools)
@@ -11,6 +12,11 @@ commands:
     description: Open your fragments
   dloot:
     description: Reopen the dragon loot window
+  power:
+    description: Show your power level
+  leaderboard:
+    description: Open the leaderboard
+    aliases: [lb]
 permissions:
   wyrmfall.admin:
     default: op

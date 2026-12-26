@@ -16,6 +16,7 @@ schedule:
   timezone: server        # or an ID such as "Asia/Makassar" or "UTC"
   times: ["20:00"]        # 24-hour HH:mm, daily
   warn-minutes: [10, 1]
+  join-reminder: true     # tell players about the next spawn when they join
 events:
   chance: 100             # % chance when the dragon perches
   cooldown-seconds: 45
@@ -63,3 +64,48 @@ fragments:
       - {material: ENCHANTED_GOLDEN_APPLE, min: 1, max: 1, weight: 15}
       - {material: ELYTRA, min: 1, max: 1, weight: 5}
       - {material: DRAGON_BREATH, min: 4, max: 10, weight: 25}
+power:
+  weight-damage: 5.0         # per point of (attack damage x attack speed)
+  weight-armor: 3.0
+  weight-toughness: 3.0
+  weight-health: 1.0         # per max health above 20
+  weight-enchant-level: 2.0  # per vanilla enchantment level on armor and main hand
+  ae-per-level: 3.0          # Advanced Enchantments: points per enchant level
+  ae-overrides: {}           # e.g. {lifesteal: 6, obsidianshield: 4}
+  lore-fallback: true        # read "Name III" lore lines if the AE API is not usable
+  update-seconds: 30
+scaling:
+  reference-power: 100       # the power level that gives a normal-strength boss
+  min-scale: 0.6
+  max-scale: 5.0
+  health-exponent: 1.0
+  damage-exponent: 0.5
+  extra-player-health: 0.5   # +50% boss health per extra player
+boss-totem:
+  enabled: true
+  min-distance: 96
+  cooldown-seconds: 3600
+  base-health: 200           # at reference power, one player, max 1024
+  adds-base: 4
+  adds-per-player: 2
+  fragments: 5               # Fragments of the End dropped by the boss
+  dragon-fragment-chance: 15 # % chance of a Fragment of the Dragon
+  structures:                # % chance per generated structure
+    "minecraft:stronghold": 100
+    "minecraft:mansion": 100
+    "minecraft:ancient_city": 100
+    "minecraft:trial_chambers": 80
+    "minecraft:desert_pyramid": 60
+    "minecraft:jungle_pyramid": 60
+    "minecraft:pillager_outpost": 60
+    "minecraft:igloo": 40
+    "minecraft:swamp_hut": 40
+    "minecraft:village_plains": 30
+    "minecraft:village_desert": 30
+    "minecraft:village_savanna": 30
+    "minecraft:village_snowy": 30
+    "minecraft:village_taiga": 30
+    "minecraft:mineshaft": 15
+    "minecraft:fortress": 40
+    "minecraft:bastion_remnant": 40
+    "minecraft:end_city": 30

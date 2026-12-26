@@ -20,6 +20,11 @@ import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.*;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.block.Block;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.generator.structure.GeneratedStructure;
+import org.bukkit.util.BoundingBox;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import java.util.regex.*;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -56,6 +61,25 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private File totemFile;
     private File fragFile;
     private final List<EnderCrystal> crystals = new ArrayList<>();
+    private final Set<String> bossTotems = new HashSet<>();
+    private final Set<String> seenStructures = new HashSet<>();
+    private final Map<UUID, Stats> stats = new HashMap<>();
+    private File statsFile;
+    private boolean statsDirty, warnedAE;
+    private int statTick;
+    static final class Stats {
+        String name = "?"; int power, dragonKills, totems, bosses; double damage;
+    }
+    record Power(int total, int offense, int defense, int enchants, int custom, int vanillaLevels, int customLevels) {}
+    static final class Board implements InventoryHolder {
+        Inventory inv; String cat = "power";
+        public Inventory getInventory() { return inv; }
+    }
+    private static final String[][] CATS = {
+            {"power", "Power Level", "NETHERITE_CHESTPLATE"}, {"dragon", "Dragon Kills", "DRAGON_HEAD"},
+            {"damage", "Dragon Damage", "DIAMOND_SWORD"}, {"totems", "Totems Cleared", "CRYING_OBSIDIAN"},
+            {"bosses", "Bosses Slain", "WITHER_SKELETON_SKULL"}};
+    private static final Pattern ROMAN = Pattern.compile("^(.+?)\\s+(X|IX|IV|VIII|VII|VI|V|III|II|I)$");
     private YamlConfiguration fragData;
     static final class FragEditor implements InventoryHolder {
         Inventory inv; String type = "end";
@@ -63,6 +87,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
     static final class Encounter {
         Location totem; int wave; long started = System.currentTimeMillis();
+        boolean boss; int players = 1; double power, scale = 1; Mob bossMob;
+        net.kyori.adventure.bossbar.BossBar bar;
+        final Set<Player> viewers = new HashSet<>();
         final List<Mob> mobs = new ArrayList<>();
     }
     private File lootFile;
@@ -84,11 +111,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         loadLoot();
         loadFragLoot();
         loadTotems();
+        loadStats();
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getScheduler().runTaskTimer(this, this::tick, 20, 20);
     }
 
-    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); clearHorde(); if (timeLeft > 0) resolve(); }
+    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); clearHorde(); saveStats(); if (timeLeft > 0) resolve(); }
 
     // ---------- dragon stats ----------
     @EventHandler public void onAdd(EntityAddToWorldEvent e) {
@@ -264,6 +292,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         meter = hits.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
         rollLoot();
         meter.forEach(m -> give(m.getKey(), fragmentItem("dragon", getConfig().getInt("fragments.dragon-drop-amount"))));
+        for (var m : meter) {
+            Stats st = stat(m.getKey());
+            st.name = name(m.getKey());
+            st.dragonKills++;
+            st.damage += m.getValue();
+        }
+        statsDirty = true;
         timeLeft = getConfig().getInt("roll-seconds");
         double total = meter.stream().mapToDouble(Map.Entry::getValue).sum();
         for (var entry : meter) {
@@ -338,6 +373,346 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             drop.color = color((String) m.get("rarity"));
             drops.add(drop);
         }
+    }
+
+    // ---------- power level ----------
+    private static double attr(Player p, Attribute a, double def) {
+        var i = p.getAttribute(a);
+        return i == null ? def : i.getValue();
+    }
+
+    private Power power(Player p) {
+        double dps = attr(p, Attribute.ATTACK_DAMAGE, 1) * attr(p, Attribute.ATTACK_SPEED, 4);
+        double armor = attr(p, Attribute.ARMOR, 0), tough = attr(p, Attribute.ARMOR_TOUGHNESS, 0), hp = attr(p, Attribute.MAX_HEALTH, 20);
+        int vanilla = 0, customLevels = 0;
+        double customPts = 0;
+        List<ItemStack> gear = new ArrayList<>(Arrays.asList(p.getInventory().getArmorContents()));
+        gear.add(p.getInventory().getItemInMainHand());
+        for (ItemStack it : gear) {
+            if (it == null || it.getType().isAir()) continue;
+            for (var en : it.getEnchantments().entrySet())
+                if (!en.getKey().getKey().getKey().contains("curse")) vanilla += en.getValue();
+            for (var ae : customEnchants(it).entrySet()) {
+                customLevels += ae.getValue();
+                customPts += ae.getValue() * getConfig().getDouble("power.ae-overrides." + ae.getKey(), getConfig().getDouble("power.ae-per-level"));
+            }
+        }
+        int offense = (int) Math.round(dps * getConfig().getDouble("power.weight-damage"));
+        int defense = (int) Math.round(armor * getConfig().getDouble("power.weight-armor") + tough * getConfig().getDouble("power.weight-toughness")
+                + Math.max(0, hp - 20) * getConfig().getDouble("power.weight-health"));
+        int ench = (int) Math.round(vanilla * getConfig().getDouble("power.weight-enchant-level"));
+        int custom = (int) Math.round(customPts);
+        return new Power(offense + defense + ench + custom, offense, defense, ench, custom, vanilla, customLevels);
+    }
+
+    // Advanced Enchantments: try its API by reflection, then fall back to reading the item lore
+    private Map<String, Integer> customEnchants(ItemStack item) {
+        Map<String, Integer> out = new HashMap<>();
+        if (!Bukkit.getPluginManager().isPluginEnabled("AdvancedEnchantments")) return out;
+        try {
+            Class<?> api = Class.forName("net.advancedplugins.ae.api.AEAPI");
+            Object r = api.getMethod("getEnchantmentsOnItem", ItemStack.class).invoke(null, item);
+            if (r instanceof Map<?, ?> m) {
+                m.forEach((k, v) -> out.put(String.valueOf(k).toLowerCase(), v instanceof Number n ? n.intValue() : 1));
+                return out;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            if (!warnedAE) { warnedAE = true; getLogger().warning("AdvancedEnchantments API not usable, reading item lore instead: " + ex); }
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (getConfig().getBoolean("power.lore-fallback") && meta != null && meta.hasLore())
+            for (Component line : meta.lore()) {
+                Matcher mt = ROMAN.matcher(PlainTextComponentSerializer.plainText().serialize(line).trim());
+                if (mt.matches()) out.merge(mt.group(1).trim().toLowerCase(), roman(mt.group(2)), Integer::sum);
+            }
+        return out;
+    }
+
+    private static int roman(String r) {
+        return switch (r) {
+            case "I" -> 1; case "II" -> 2; case "III" -> 3; case "IV" -> 4; case "V" -> 5;
+            case "VI" -> 6; case "VII" -> 7; case "VIII" -> 8; case "IX" -> 9; default -> 10;
+        };
+    }
+
+    private void showPower(Player p) {
+        Power pw = power(p);
+        p.sendMessage(text("=== Your Power Level: " + pw.total() + " ===", NamedTextColor.GOLD));
+        p.sendMessage(text("Offense (damage x attack speed): +" + pw.offense(), NamedTextColor.YELLOW));
+        p.sendMessage(text("Defense (armor, toughness, health): +" + pw.defense(), NamedTextColor.YELLOW));
+        p.sendMessage(text("Vanilla enchantments (" + pw.vanillaLevels() + " levels): +" + pw.enchants(), NamedTextColor.YELLOW));
+        if (pw.customLevels() > 0 || Bukkit.getPluginManager().isPluginEnabled("AdvancedEnchantments"))
+            p.sendMessage(text("Advanced Enchantments (" + pw.customLevels() + " levels): +" + pw.custom(), NamedTextColor.YELLOW));
+        p.sendMessage(text("Totem bosses scale to the average power of nearby players.", NamedTextColor.GRAY));
+    }
+
+    private void setupEncounter(Encounter en, boolean boss) {
+        en.boss = boss;
+        var near = en.totem.getWorld().getNearbyPlayers(en.totem, 40).stream().filter(p -> !p.isDead()).toList();
+        double ref = getConfig().getDouble("scaling.reference-power");
+        en.players = Math.max(1, near.size());
+        en.power = near.stream().mapToInt(p -> power(p).total()).average().orElse(ref);
+        en.scale = Math.max(getConfig().getDouble("scaling.min-scale"), Math.min(getConfig().getDouble("scaling.max-scale"), en.power / ref));
+    }
+
+    private void tickStats() {
+        statTick++;
+        if (statTick % Math.max(5, getConfig().getInt("power.update-seconds")) == 0)
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                if (p.getGameMode() != GameMode.SURVIVAL && p.getGameMode() != GameMode.ADVENTURE) continue;
+                Stats st = stat(p.getUniqueId());
+                st.name = p.getName();
+                int pw = power(p).total();
+                if (pw > st.power) { st.power = pw; statsDirty = true; }
+            }
+        if (statTick % 60 == 0 && statsDirty) saveStats();
+    }
+
+    // ---------- stats and leaderboard ----------
+    private Stats stat(UUID id) { return stats.computeIfAbsent(id, k -> new Stats()); }
+
+    private void loadStats() {
+        statsFile = new File(getDataFolder(), "stats.yml");
+        YamlConfiguration y = YamlConfiguration.loadConfiguration(statsFile);
+        for (String id : y.getKeys(false)) {
+            ConfigurationSection sec = y.getConfigurationSection(id);
+            if (sec == null) continue;
+            Stats st = new Stats();
+            st.name = sec.getString("name", "?");
+            st.power = sec.getInt("power");
+            st.dragonKills = sec.getInt("dragon");
+            st.totems = sec.getInt("totems");
+            st.bosses = sec.getInt("bosses");
+            st.damage = sec.getDouble("damage");
+            stats.put(UUID.fromString(id), st);
+        }
+    }
+
+    private void saveStats() {
+        YamlConfiguration y = new YamlConfiguration();
+        stats.forEach((id, st) -> {
+            String b = id + ".";
+            y.set(b + "name", st.name); y.set(b + "power", st.power); y.set(b + "dragon", st.dragonKills);
+            y.set(b + "totems", st.totems); y.set(b + "bosses", st.bosses); y.set(b + "damage", st.damage);
+        });
+        try { y.save(statsFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
+        statsDirty = false;
+    }
+
+    private static double value(Stats st, String cat) {
+        return switch (cat) {
+            case "power" -> st.power; case "dragon" -> st.dragonKills; case "damage" -> st.damage;
+            case "totems" -> st.totems; default -> st.bosses;
+        };
+    }
+
+    private void openBoard(Player p, String cat) {
+        Board b = new Board();
+        b.cat = Arrays.stream(CATS).anyMatch(c -> c[0].equals(cat)) ? cat : "power";
+        b.inv = Bukkit.createInventory(b, 54, text("Wyrmfall Leaderboard", NamedTextColor.GOLD));
+        drawBoard(b, p);
+        p.openInventory(b.inv);
+    }
+
+    private void drawBoard(Board b, Player viewer) {
+        Inventory inv = b.inv;
+        inv.clear();
+        for (int i = 0; i < CATS.length; i++) {
+            boolean on = CATS[i][0].equals(b.cat);
+            inv.setItem(2 + i, icon(Material.valueOf(CATS[i][2]), text(CATS[i][1] + (on ? " (selected)" : ""), on ? NamedTextColor.GOLD : NamedTextColor.WHITE),
+                    text("Click to view", NamedTextColor.GRAY)));
+        }
+        var rows = stats.entrySet().stream().filter(e -> value(e.getValue(), b.cat) > 0)
+                .sorted((x, y) -> Double.compare(value(y.getValue(), b.cat), value(x.getValue(), b.cat))).toList();
+        int[] slots = {11, 12, 13, 14, 15, 20, 21, 22, 23, 24};
+        int rank = -1;
+        for (int i = 0; i < rows.size(); i++) if (rows.get(i).getKey().equals(viewer.getUniqueId())) rank = i + 1;
+        for (int i = 0; i < Math.min(10, rows.size()); i++) {
+            var e = rows.get(i);
+            ItemStack head = icon(Material.PLAYER_HEAD, text("#" + (i + 1) + " " + e.getValue().name, i == 0 ? NamedTextColor.GOLD : NamedTextColor.YELLOW),
+                    text(String.valueOf(Math.round(value(e.getValue(), b.cat))), NamedTextColor.GRAY));
+            SkullMeta sm = (SkullMeta) head.getItemMeta();
+            sm.setOwningPlayer(Bukkit.getOfflinePlayer(e.getKey()));
+            head.setItemMeta(sm);
+            inv.setItem(slots[i], head);
+        }
+        Stats mine = stats.getOrDefault(viewer.getUniqueId(), new Stats());
+        inv.setItem(49, icon(Material.COMPASS, text(rank > 0 ? "Your rank: #" + rank : "You are not ranked yet", NamedTextColor.AQUA),
+                text("Your value: " + Math.round(value(mine, b.cat)), NamedTextColor.GRAY)));
+    }
+
+    @EventHandler public void onBoardClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof Board b)) return;
+        e.setCancelled(true);
+        int i = e.getRawSlot() - 2;
+        if (i >= 0 && i < CATS.length && e.getWhoClicked() instanceof Player p) { b.cat = CATS[i][0]; drawBoard(b, p); }
+    }
+
+    private void finishEncounter(Encounter en, List<Player> near) {
+        hideBar(en);
+        for (Player n : near) {
+            Stats st = stat(n.getUniqueId());
+            st.name = n.getName();
+            if (en.boss) st.bosses++; else st.totems++;
+        }
+        statsDirty = true;
+    }
+
+    private void updateBar(Encounter en, List<Player> near) {
+        if (en.bossMob == null) return;
+        double max = en.bossMob.getAttribute(Attribute.MAX_HEALTH).getValue();
+        double hp = en.bossMob.isValid() ? en.bossMob.getHealth() : 0;
+        float progress = (float) Math.max(0, Math.min(1, hp / max));
+        Component base = en.bossMob.customName() != null ? en.bossMob.customName() : text("Boss", NamedTextColor.GOLD);
+        Component title = base.append(text("  " + Math.round(hp) + " / " + Math.round(max), NamedTextColor.WHITE));
+        var color = progress > 0.5f ? net.kyori.adventure.bossbar.BossBar.Color.PURPLE
+                : progress > 0.25f ? net.kyori.adventure.bossbar.BossBar.Color.YELLOW : net.kyori.adventure.bossbar.BossBar.Color.RED;
+        if (en.bar == null)
+            en.bar = net.kyori.adventure.bossbar.BossBar.bossBar(title, progress, color, net.kyori.adventure.bossbar.BossBar.Overlay.NOTCHED_10);
+        en.bar.name(title).progress(progress).color(color);
+        for (Player p : near) { p.showBossBar(en.bar); en.viewers.add(p); }
+        en.viewers.removeIf(p -> {
+            if (near.contains(p)) return false;
+            p.hideBossBar(en.bar);
+            return true;
+        });
+    }
+
+    private void hideBar(Encounter en) {
+        if (en.bar != null) en.viewers.forEach(p -> p.hideBossBar(en.bar));
+        en.viewers.clear();
+    }
+
+    // ---------- boss totems in vanilla structures ----------
+    @EventHandler public void onChunkStructures(ChunkLoadEvent e) {
+        if (!e.isNewChunk() || !getConfig().getBoolean("boss-totem.enabled")) return;
+        ConfigurationSection chances = getConfig().getConfigurationSection("boss-totem.structures");
+        if (chances == null) return;
+        World w = e.getWorld();
+        Chunk chunk = e.getChunk();
+        for (GeneratedStructure gs : chunk.getStructures()) {
+            String id = gs.getStructure().getKey().toString();
+            if (!chances.contains(id)) continue;
+            BoundingBox box = gs.getBoundingBox();
+            if (!seenStructures.add(id + "@" + box.getMinX() + "," + box.getMinY() + "," + box.getMinZ())) continue;
+            if (ThreadLocalRandom.current().nextDouble(100) >= chances.getDouble(id)) continue;
+            if (nearBoss(w, box.getCenterX(), box.getCenterZ(), getConfig().getInt("boss-totem.min-distance"))) continue;
+            getServer().getScheduler().runTask(this, () -> placeBossTotem(w, chunk, gs));
+        }
+    }
+
+    private boolean nearBoss(World w, double x, double z, int dist) {
+        for (String k : bossTotems) {
+            String[] part = k.split(",");
+            if (part[0].equals(w.getName()) && Math.hypot(x - Integer.parseInt(part[1]), z - Integer.parseInt(part[3])) < dist) return true;
+        }
+        return false;
+    }
+
+    private void placeBossTotem(World w, Chunk chunk, GeneratedStructure gs) {
+        List<BoundingBox> boxes = new ArrayList<>();
+        gs.getPieces().forEach(pc -> boxes.add(pc.getBoundingBox()));
+        if (boxes.isEmpty()) boxes.add(gs.getBoundingBox());
+        Collections.shuffle(boxes);
+        for (BoundingBox box : boxes.subList(0, Math.min(12, boxes.size()))) {
+            Location spot = findSpot(w, box, chunk.getX() * 16, chunk.getZ() * 16);
+            if (spot != null) { buildBossTotem(w, spot.getBlockX(), spot.getBlockY(), spot.getBlockZ()); return; }
+        }
+    }
+
+    // a floor with a 3x3x3 open space above it, inside the box and inside this chunk
+    private Location findSpot(World w, BoundingBox box, int cx0, int cz0) {
+        int x0 = (int) Math.max(box.getMinX(), cx0 + 1), x1 = (int) Math.min(box.getMaxX() - 1, cx0 + 14);
+        int z0 = (int) Math.max(box.getMinZ(), cz0 + 1), z1 = (int) Math.min(box.getMaxZ() - 1, cz0 + 14);
+        if (x1 < x0 || z1 < z0) return null;
+        int y0 = Math.max(w.getMinHeight() + 1, (int) box.getMinY()), y1 = Math.min(w.getMaxHeight() - 4, (int) box.getMaxY());
+        var random = ThreadLocalRandom.current();
+        for (int t = 0; t < 25; t++) {
+            int x = random.nextInt(x0, x1 + 1), z = random.nextInt(z0, z1 + 1);
+            for (int y = y0; y <= y1; y++)
+                if (w.getBlockAt(x, y - 1, z).getType().isSolid() && openAbove(w, x, y, z)) return new Location(w, x, y, z);
+        }
+        return null;
+    }
+
+    private boolean openAbove(World w, int x, int y, int z) {
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dz = -1; dz <= 1; dz++)
+                for (int dy = 0; dy <= 2; dy++) {
+                    Block b = w.getBlockAt(x + dx, y + dy, z + dz);
+                    if (!b.isPassable() || b.isLiquid()) return false;
+                }
+        return true;
+    }
+
+    private void buildBossTotem(World w, int x, int y, int z) {
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dz = -1; dz <= 1; dz++) {
+                Block f = w.getBlockAt(x + dx, y - 1, z + dz);
+                if (dx == 0 && dz == 0) f.setType(Material.CHISELED_POLISHED_BLACKSTONE, false);
+                else if (f.getType().isSolid()) f.setType(Material.POLISHED_BLACKSTONE_BRICKS, false);
+            }
+        w.getBlockAt(x, y, z).setType(Material.GILDED_BLACKSTONE, false);
+        w.getBlockAt(x, y + 1, z).setType(Material.SOUL_LANTERN, false);
+        String key = w.getName() + "," + x + "," + y + "," + z;
+        totems.put(key, 0L);
+        bossTotems.add(key);
+        saveTotems();
+    }
+
+    private Location spawnSpot(Location totem) {
+        World w = totem.getWorld();
+        var random = ThreadLocalRandom.current();
+        int tx = totem.getBlockX(), ty = totem.getBlockY(), tz = totem.getBlockZ();
+        for (int t = 0; t < 25; t++) {
+            double a = random.nextDouble(2 * Math.PI), r = 3 + random.nextDouble(5);
+            int x = tx + (int) Math.round(r * Math.cos(a)), z = tz + (int) Math.round(r * Math.sin(a));
+            for (int dy : new int[]{0, 1, -1, 2, -2, 3, -3}) {
+                int y = ty + dy;
+                if (w.getBlockAt(x, y - 1, z).getType().isSolid() && w.getBlockAt(x, y, z).isPassable() && w.getBlockAt(x, y + 1, z).isPassable())
+                    return new Location(w, x + 0.5, y, z + 0.5);
+            }
+        }
+        return totem.clone().add(0, 2, 0);
+    }
+
+    private void tagMob(Mob mob) {
+        mob.setRemoveWhenFarAway(false);
+        mob.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0));
+        mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemmob"), PersistentDataType.BOOLEAN, true);
+    }
+
+    private void spawnBoss(Encounter en) {
+        World w = en.totem.getWorld();
+        var random = ThreadLocalRandom.current();
+        double ref = getConfig().getDouble("scaling.reference-power");
+        EntityType[] bosses = {EntityType.VINDICATOR, EntityType.RAVAGER, EntityType.WITHER_SKELETON, EntityType.EVOKER};
+        if (w.spawnEntity(spawnSpot(en.totem), bosses[random.nextInt(bosses.length)]) instanceof Mob mob) {
+            double hp = Math.min(1024, getConfig().getDouble("boss-totem.base-health") * Math.pow(en.scale, getConfig().getDouble("scaling.health-exponent"))
+                    * (1 + getConfig().getDouble("scaling.extra-player-health") * (en.players - 1)));
+            mob.getAttribute(Attribute.MAX_HEALTH).setBaseValue(hp);
+            mob.setHealth(hp);
+            var dmg = mob.getAttribute(Attribute.ATTACK_DAMAGE);
+            if (dmg != null) dmg.setBaseValue(dmg.getBaseValue() * Math.pow(en.scale, getConfig().getDouble("scaling.damage-exponent")));
+            mob.customName(text("Ruin Warden [Power " + Math.round(en.scale * ref) + "]", NamedTextColor.GOLD));
+            mob.setCustomNameVisible(true);
+            mob.setGlowing(true);
+            tagMob(mob);
+            mob.getPersistentDataContainer().set(new NamespacedKey(this, "structureboss"), PersistentDataType.BOOLEAN, true);
+            en.mobs.add(mob);
+            en.bossMob = mob;
+        }
+        int adds = getConfig().getInt("boss-totem.adds-base") + getConfig().getInt("boss-totem.adds-per-player") * (en.players - 1);
+        EntityType[] pool = {EntityType.ZOMBIE, EntityType.SKELETON, EntityType.HUSK, EntityType.STRAY, EntityType.SPIDER};
+        for (int i = 0; i < adds; i++)
+            if (w.spawnEntity(spawnSpot(en.totem), pool[random.nextInt(pool.length)]) instanceof Mob mob) {
+                var hp = mob.getAttribute(Attribute.MAX_HEALTH);
+                hp.setBaseValue(Math.min(1024, hp.getBaseValue() * getConfig().getDouble("totem.health-multiplier") * Math.sqrt(en.scale)));
+                mob.setHealth(hp.getValue());
+                mob.customName(text("Warden's thrall", NamedTextColor.RED));
+                tagMob(mob);
+                en.mobs.add(mob);
+            }
     }
 
     // ---------- fragments ----------
@@ -572,12 +947,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         for (String line : YamlConfiguration.loadConfiguration(totemFile).getStringList("totems")) {
             String[] part = line.split("\\|");
             totems.put(part[0], Long.parseLong(part[1]));
+            if (part.length > 2) bossTotems.add(part[0]);
         }
     }
 
     private void saveTotems() {
         YamlConfiguration data = new YamlConfiguration();
-        data.set("totems", totems.entrySet().stream().map(t -> t.getKey() + "|" + t.getValue()).toList());
+        data.set("totems", totems.entrySet().stream().map(t -> t.getKey() + "|" + t.getValue() + (bossTotems.contains(t.getKey()) ? "|boss" : "")).toList());
         try { data.save(totemFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
     }
 
@@ -649,8 +1025,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         Encounter en = new Encounter();
         en.totem = e.getClickedBlock().getLocation().add(0.5, 0, 0.5);
         encounters.put(key, en);
+        setupEncounter(en, bossTotems.contains(key));
         for (Player n : en.totem.getWorld().getNearbyPlayers(en.totem, 40)) {
-            n.showTitle(Title.title(text("THE TOTEM AWAKENS", NamedTextColor.DARK_RED), text("Defend the ruins!", NamedTextColor.GRAY)));
+            n.showTitle(Title.title(text(en.boss ? "BOSS AWAKENS" : "THE TOTEM AWAKENS", NamedTextColor.DARK_RED), text("Threat " + Math.round(en.scale * getConfig().getDouble("scaling.reference-power")) + "  |  Party power " + Math.round(en.power), NamedTextColor.GRAY)));
             n.playSound(n.getLocation(), Sound.BLOCK_END_PORTAL_SPAWN, 1f, 1f);
         }
     }
@@ -661,24 +1038,30 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             Encounter en = entry.getValue();
             en.mobs.removeIf(m -> !m.isValid());
             var near = en.totem.getWorld().getNearbyPlayers(en.totem, 40).stream().filter(p -> !p.isDead()).toList();
+            updateBar(en, near);
             if (near.isEmpty() || System.currentTimeMillis() - en.started > getConfig().getInt("totem.timeout-seconds") * 1000L) {
                 en.mobs.forEach(Entity::remove);
+                hideBar(en);
                 it.remove();
                 continue;
             }
             if (!en.mobs.isEmpty()) continue;
-            if (en.wave >= getConfig().getInt("totem.waves")) {
-                totems.put(entry.getKey(), System.currentTimeMillis() + getConfig().getInt("totem.cooldown-seconds") * 1000L);
+            if (en.wave >= (en.boss ? 1 : getConfig().getInt("totem.waves"))) {
+                totems.put(entry.getKey(), System.currentTimeMillis() + getConfig().getInt(en.boss ? "boss-totem.cooldown-seconds" : "totem.cooldown-seconds") * 1000L);
                 saveTotems();
                 it.remove();
+                finishEncounter(en, near);
                 near.forEach(n -> {
                     n.showTitle(Title.title(text("TOTEM CLEARED", NamedTextColor.GOLD), text("The ruins fall silent", NamedTextColor.GRAY)));
                     n.playSound(n.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
                 });
             } else {
                 en.wave++;
-                spawnWave(en);
-                near.forEach(n -> n.sendMessage(text("Wave " + en.wave + "/" + getConfig().getInt("totem.waves"), NamedTextColor.RED)));
+                if (en.boss) spawnBoss(en);
+                else {
+                    spawnWave(en);
+                    near.forEach(n -> n.sendMessage(text("Wave " + en.wave + "/" + getConfig().getInt("totem.waves"), NamedTextColor.RED)));
+                }
             }
         }
     }
@@ -691,15 +1074,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         EntityType[] pool = {EntityType.ZOMBIE, EntityType.SKELETON, EntityType.HUSK, EntityType.STRAY, EntityType.SPIDER};
         for (int i = 0; i < count + (last ? 1 : 0); i++) {
             boolean boss = last && i == count;
-            double angle = random.nextDouble(2 * Math.PI), r = 7 + random.nextDouble(3);
-            int x = en.totem.getBlockX() + (int) Math.round(r * Math.cos(angle));
-            int z = en.totem.getBlockZ() + (int) Math.round(r * Math.sin(angle));
-            int y = w.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES) + 1;
-            if (Math.abs(y - en.totem.getBlockY()) > 6) y = en.totem.getBlockY() + 1;
-            Entity spawned = w.spawnEntity(new Location(w, x + 0.5, y, z + 0.5), boss ? EntityType.VINDICATOR : pool[random.nextInt(pool.length)]);
+            Entity spawned = w.spawnEntity(spawnSpot(en.totem), boss ? EntityType.VINDICATOR : pool[random.nextInt(pool.length)]);
             if (!(spawned instanceof Mob mob)) continue;
             var hp = mob.getAttribute(Attribute.MAX_HEALTH);
-            hp.setBaseValue(hp.getBaseValue() * getConfig().getDouble(boss ? "totem.boss-health-multiplier" : "totem.health-multiplier"));
+            hp.setBaseValue(Math.min(1024, hp.getBaseValue() * getConfig().getDouble(boss ? "totem.boss-health-multiplier" : "totem.health-multiplier") * Math.sqrt(en.scale)));
             mob.setHealth(hp.getValue());
             mob.customName(text(boss ? "Ruin Guardian" : "Cursed " + mob.getType().name().toLowerCase().replace('_', ' '),
                     boss ? NamedTextColor.GOLD : NamedTextColor.RED));
@@ -707,6 +1085,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             mob.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0));
             mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemmob"), PersistentDataType.BOOLEAN, true);
             if (boss) mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemboss"), PersistentDataType.BOOLEAN, true);
+            if (boss) en.bossMob = mob;
             en.mobs.add(mob);
         }
     }
@@ -714,6 +1093,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     @EventHandler public void onTotemMobDeath(EntityDeathEvent e) {
         var pdc = e.getEntity().getPersistentDataContainer();
         if (!pdc.has(new NamespacedKey(this, "totemmob"))) return;
+        if (pdc.has(new NamespacedKey(this, "structureboss"))) {
+            e.getDrops().add(fragmentItem("end", getConfig().getInt("boss-totem.fragments")));
+            if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("boss-totem.dragon-fragment-chance"))
+                e.getDrops().add(fragmentItem("dragon", 1));
+            return;
+        }
         if (pdc.has(new NamespacedKey(this, "totemboss")))
             e.getDrops().add(fragmentItem("end", getConfig().getInt("totem.boss-fragments")));
         else if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("totem.fragment-chance"))
@@ -725,6 +1110,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (!totems.containsKey(key)) return;
         if (!e.getPlayer().hasPermission("wyrmfall.admin")) { e.setCancelled(true); return; }
         totems.remove(key);
+        bossTotems.remove(key);
         saveTotems();
     }
 
@@ -950,11 +1336,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board) e.setCancelled(true);
     }
 
     private void tick() {
         tickTotems();
+        tickStats();
         checkSchedule();
         if (timeLeft <= 0) return;
         if (--timeLeft == 0) resolve(); else refresh();
@@ -1007,6 +1394,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onJoin(PlayerJoinEvent e) {
+        Player joined = e.getPlayer();
+        getServer().getScheduler().runTaskLater(this, () -> { if (joined.isOnline()) dragonReminder(joined); }, 60L);
         UUID id = e.getPlayer().getUniqueId();
         var items = pendingItems(id);
         if (items.isEmpty()) return;
@@ -1016,6 +1405,30 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     // ---------- schedule ----------
+    private void dragonReminder(Player p) {
+        if (!getConfig().getBoolean("schedule.join-reminder", true)) return;
+        for (World w : Bukkit.getWorlds()) {
+            var battle = w.getEnderDragonBattle();
+            if (battle != null && battle.getEnderDragon() != null) {
+                p.sendMessage(text("The Ender Dragon is alive in The End right now!", NamedTextColor.DARK_PURPLE));
+                return;
+            }
+        }
+        ZoneId zone = zone();
+        LocalDateTime now = LocalDateTime.now(zone), best = null;
+        for (String t : getConfig().getStringList("schedule.times")) {
+            try {
+                LocalDateTime at = LocalDate.now(zone).atTime(LocalTime.parse(t, HHMM));
+                if (!at.isAfter(now)) at = at.plusDays(1);
+                if (best == null || at.isBefore(best)) best = at;
+            } catch (DateTimeParseException ignored) { }
+        }
+        if (best == null) return;
+        Duration left = Duration.between(now, best);
+        p.sendMessage(text("The Ender Dragon respawns in " + left.toHours() + "h " + left.toMinutesPart() + "m ("
+                + best.format(HHMM) + ", " + zone + ")", NamedTextColor.LIGHT_PURPLE));
+    }
+
     private ZoneId zone() {
         String z = getConfig().getString("schedule.timezone", "server");
         try { return z.equalsIgnoreCase("server") ? ZoneId.systemDefault() : ZoneId.of(z); }
@@ -1059,6 +1472,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Opens the fragment menu. Click a fragment to spend XP levels and roll for a reward. Fragments of the End drop from totem monsters. Fragments of the Dragon are given to everyone who fights the Ender Dragon.", "/fragment", false);
         h("dloot", "/dloot", "Reopen the dragon loot window",
                 "Reopens the Need/Greed/Pass window from the last dragon kill while rolls are still running. Only players who damaged the dragon can use it.", "/dloot", false);
+        h("power", "/power", "Show your power level",
+                "Shows your power level, calculated from your damage, armor, health and enchantments, including Advanced Enchantments. Totem bosses scale to the power of the players nearby.", "/power", false);
+        h("leaderboard", "/leaderboard [category]", "Open the leaderboard",
+                "Opens the rankings. Categories: power, dragon, damage, totems, bosses. Click the icons at the top to switch.", "/leaderboard dragon", false);
         h("help", "/wyrmfall help [topic]", "Show this help",
                 "Lists commands, or explains one command in detail. Use the topic guide for an overview of the whole plugin.", "/wyrmfall help add", false);
         h("add", "/wyrmfall add <HH:mm>", "Add a daily dragon spawn time",
@@ -1075,6 +1492,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Same as the loot editor but for fragment rewards, with tabs for End and Dragon. Left/right-click changes weight, shift-click doubles the amount, Q removes.", "/wyrmfall fragloot", true);
         h("totem", "/wyrmfall totem", "Build a ruin where you stand",
                 "Builds a ruin with a totem at your position. Natural ruins only appear in newly generated chunks, so use this to test or place one by hand.", "/wyrmfall totem", true);
+        h("bosstotem", "/wyrmfall bosstotem", "Build a boss totem in front of you",
+                "Builds a boss totem two blocks in front of you. Natural boss totems appear inside vanilla structures such as strongholds, pyramids and villages.", "/wyrmfall bosstotem", true);
         h("give", "/wyrmfall give <end|dragon> [amount]", "Give yourself fragments", "Gives you Fragments of the End or the Dragon for testing.", "/wyrmfall give dragon 3", true);
         h("reload", "/wyrmfall reload", "Reload config.yml", "Reloads config.yml. Loot tables are saved in loot.yml and fragloot.yml and are edited in game.", "/wyrmfall reload", true);
     }
@@ -1098,7 +1517,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Perch events: when the dragon lands, a random event rolls on screen and hits everyone in the fight.",
                     "Enrage: at " + getConfig().getInt("enrage.health-percent") + "% health the dragon rains fireballs and meteors. Meteors show a warning circle first. Healing crystals appear, so break them to stop its regeneration.",
                     "Totems: cursed ruins appear in new terrain. Right-click the totem to fight waves of monsters, which drop Fragments of the End.",
-                    "Fragments: /fragment opens the menu. Opening one costs XP levels and gives a reward."))
+                    "Fragments: /fragment opens the menu. Opening one costs XP levels and gives a reward.",
+                    "Power level: /power shows yours. Totem monsters and bosses scale to the average power of the players nearby.",
+                    "Boss totems: found inside vanilla structures. They hold a single scaled boss with a boss bar and drop better fragments.",
+                    "Leaderboard: /leaderboard ranks power, dragon kills, dragon damage, totems and bosses."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -1116,7 +1538,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         List<String> options = new ArrayList<>();
         if (args.length == 1) {
             options.add("help");
-            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "give", "reload"));
+            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "give", "reload"));
         } else if (args.length == 2 && args[0].equalsIgnoreCase("help")) {
             options.add("guide");
             HELP.forEach((k, v) -> { if (admin || !v.admin()) options.add(k); });
@@ -1128,6 +1550,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- commands ----------
     @Override public boolean onCommand(CommandSender s, Command c, String label, String[] args) {
+        if (c.getName().equals("power")) {
+            if (s instanceof Player p) showPower(p);
+            return true;
+        }
+        if (c.getName().equals("leaderboard")) {
+            if (s instanceof Player p) openBoard(p, args.length > 0 ? args[0].toLowerCase() : "power");
+            return true;
+        }
         if (c.getName().equals("fragment")) {
             if (s instanceof Player p) openFragment(p);
             return true;
@@ -1189,6 +1619,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     ed.inv = Bukkit.createInventory(ed, 54, text("Fragment Loot Editor", NamedTextColor.DARK_PURPLE));
                     drawFragEditor(ed);
                     p.openInventory(ed.inv);
+                }
+            }
+            case "bosstotem" -> {
+                if (s instanceof Player p) {
+                    Location at = p.getLocation().add(p.getLocation().getDirection().setY(0).normalize().multiply(2));
+                    buildBossTotem(p.getWorld(), at.getBlockX(), at.getBlockY(), at.getBlockZ());
+                    s.sendMessage("Boss totem built.");
                 }
             }
             case "reload" -> { reloadConfig(); s.sendMessage("Config reloaded."); }
