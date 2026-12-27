@@ -68,7 +68,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private final Map<UUID, net.kyori.adventure.bossbar.BossBar> wardenBars = new HashMap<>();
     private final Map<UUID, Set<Player>> wardenViewers = new HashMap<>();
     private final Map<String, Long> wardenReady = new HashMap<>();
-    private final Map<UUID, int[]> warnings = new HashMap<>(); // player -> {count, last shriek millis}
+    private final Map<UUID, long[]> warnings = new HashMap<>(); // player -> {count, last shriek millis}
     private record Shriek(UUID player, long time, Location where) {}
     private final List<Shriek> shrieks = new ArrayList<>();
     private final Map<String, UUID> holos = new HashMap<>();
@@ -511,8 +511,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     .min(Comparator.comparingDouble(p -> p.getLocation().distanceSquared(at))).orElse(null);
         int total = getConfig().getInt("warden.warnings");
         if (total > 0 && nearest != null) {
-            int[] w = warnings.get(nearest.getUniqueId());
-            int have = w == null ? 0 : w[0];
+            long[] w = warnings.get(nearest.getUniqueId());
+            int have = w == null ? 0 : (int) w[0];
             if (have < total) { // the shrieker is not done warning this player yet
                 if (getConfig().getBoolean("warden.log-spawns", true))
                     getLogger().info("Warden spawn, reason " + reason + ": held back, warning " + have + "/" + total);
@@ -543,13 +543,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         Location at = e.getLocation();
         if (!(at.getBlock().getBlockData() instanceof SculkShrieker ss) || !ss.isCanSummon()) return;
         long now = System.currentTimeMillis();
-        int[] w = warnings.computeIfAbsent(p.getUniqueId(), k -> new int[2]);
+        long[] w = warnings.computeIfAbsent(p.getUniqueId(), k -> new long[2]);
         if (now - w[1] > getConfig().getInt("warden.warning-reset-seconds") * 1000L) w[0] = 0;
         w[0] = Math.min(total, w[0] + 1);
         w[1] = now;
         shrieks.removeIf(sh -> now - sh.time() > 60000);
         shrieks.add(new Shriek(p.getUniqueId(), now, at));
-        warn(p, w[0], total);
+        warn(p, (int) w[0], total);
     }
 
     private Player shriekOwner(Location at) {
