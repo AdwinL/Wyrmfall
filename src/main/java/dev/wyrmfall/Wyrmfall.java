@@ -29,6 +29,8 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.GenericGameEvent;
+import org.bukkit.block.data.type.SculkShrieker;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
@@ -62,6 +64,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private File fragFile;
     private final List<EnderCrystal> crystals = new ArrayList<>();
     private final Set<String> bossTotems = new HashSet<>();
+    private final Set<UUID> bossWardens = new HashSet<>();
+    private final Map<UUID, net.kyori.adventure.bossbar.BossBar> wardenBars = new HashMap<>();
+    private final Map<UUID, Set<Player>> wardenViewers = new HashMap<>();
+    private final Map<String, Long> wardenReady = new HashMap<>();
+    private final Map<UUID, int[]> warnings = new HashMap<>(); // player -> {count, last shriek millis}
+    private record Shriek(UUID player, long time, Location where) {}
+    private final List<Shriek> shrieks = new ArrayList<>();
     private final Map<String, UUID> holos = new HashMap<>();
     private final Map<String, Component> holoText = new HashMap<>();
     private final Set<String> seenStructures = new HashSet<>();
@@ -99,7 +108,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private YamlConfiguration lootData;
     private static final List<String> RARITIES = List.of("UNCOMMON", "RARE", "EPIC", "LEGENDARY");
     static final class Editor implements InventoryHolder {
-        Inventory inv;
+        Inventory inv; String table = "items";
         public Inventory getInventory() { return inv; }
     }
     private final List<Mob> horde = new ArrayList<>();
@@ -112,6 +121,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         pendingFile = new File(getDataFolder(), "pending.yml");
         pending = YamlConfiguration.loadConfiguration(pendingFile);
         loadLoot();
+        seedWardenLoot();
         loadFragLoot();
         loadTotems();
         loadStats();
@@ -119,7 +129,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         getServer().getScheduler().runTaskTimer(this, this::tick, 20, 20);
     }
 
-    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); holos.values().forEach(id -> { Entity ent = Bukkit.getEntity(id); if (ent != null) ent.remove(); });
+    @Override public void onDisable() { encounters.values().forEach(en -> en.mobs.forEach(Entity::remove)); clearCrystals(); new ArrayList<>(bossWardens).forEach(this::dropWardenBar); holos.values().forEach(id -> { Entity ent = Bukkit.getEntity(id); if (ent != null) ent.remove(); });
         clearHorde(); saveStats(); if (timeLeft > 0) resolve(); }
 
     // ---------- dragon stats ----------
@@ -155,6 +165,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             effect(target, PotionEffectType.POISON, 5, 0);
             effect(target, PotionEffectType.BLINDNESS, 5, 0);
         }
+        if (victim instanceof Player && e.getDamager() instanceof Warden ww && isBossWarden(ww))
+            e.setDamage(e.getDamage() * getConfig().getDouble("warden.damage-multiplier") * Math.pow(
+                    ww.getPersistentDataContainer().getOrDefault(new NamespacedKey(this, "wardenscale"), PersistentDataType.DOUBLE, 1.0),
+                    getConfig().getDouble("scaling.damage-exponent")));
         if (victim instanceof Player && !storm && fromDragon(e.getDamager())) {
             e.setDamage(e.getDamage() * getConfig().getDouble("dragon.damage-multiplier"));
         } else if (victim instanceof EnderDragon d) {
@@ -166,6 +180,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             double left = d.getHealth() - e.getFinalDamage();
             if (left > 0 && left <= d.getAttribute(Attribute.MAX_HEALTH).getValue() * getConfig().getDouble("enrage.health-percent") / 100)
                 enrage(d);
+        } else if (victim instanceof Warden wd && isBossWarden(wd)) {
+            Entity src = e.getDamager() instanceof Projectile pr && pr.getShooter() instanceof Entity s ? s : e.getDamager();
+            e.setDamage(e.getDamage() * getConfig().getDouble("warden.damage-taken"));
+            if (src instanceof Player p)
+                damage.computeIfAbsent(wd.getUniqueId(), k -> new HashMap<>())
+                      .merge(p.getUniqueId(), Math.min(e.getFinalDamage(), wd.getHealth()), Double::sum);
         }
     }
 
@@ -294,7 +314,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (hits == null) return;
         if (timeLeft > 0) resolve();
         meter = hits.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
-        rollLoot();
+        rollLoot("items");
         meter.forEach(m -> give(m.getKey(), fragmentItem("dragon", getConfig().getInt("fragments.dragon-drop-amount"))));
         for (var m : meter) {
             Stats st = stat(m.getKey());
@@ -346,28 +366,28 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                         enchants.get(NamespacedKey.minecraft((String) k)), ((Number) v).intValue()));
             list.add(entry(item, ((Number) m.get("chance")).intValue(), rarity));
         }
-        saveLoot(list);
+        saveLoot("items", list);
     }
 
     private static Map<String, Object> entry(ItemStack item, int chance, String rarity) {
         return new LinkedHashMap<>(Map.of("item", item, "chance", chance, "rarity", rarity));
     }
 
-    private List<Map<String, Object>> lootList() {
+    private List<Map<String, Object>> lootList(String table) {
         List<Map<String, Object>> list = new ArrayList<>();
-        for (Map<?, ?> m : lootData.getMapList("items"))
+        for (Map<?, ?> m : lootData.getMapList(table))
             list.add(entry((ItemStack) m.get("item"), ((Number) m.get("chance")).intValue(), (String) m.get("rarity")));
         return list;
     }
 
-    private void saveLoot(List<Map<String, Object>> list) {
-        lootData.set("items", list);
+    private void saveLoot(String table, List<Map<String, Object>> list) {
+        lootData.set(table, list);
         try { lootData.save(lootFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
     }
 
-    private void rollLoot() {
+    private void rollLoot(String tableName) {
         drops.clear();
-        var table = lootList();
+        var table = lootList(tableName);
         Collections.shuffle(table);
         for (var m : table) {
             if (drops.size() >= Math.min(4, getConfig().getInt("max-drops"))) break;
@@ -377,6 +397,206 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             drop.color = color((String) m.get("rarity"));
             drops.add(drop);
         }
+    }
+
+    // ---------- the Warden as a boss ----------
+    private boolean isBossWarden(Warden w) {
+        return w.getPersistentDataContainer().has(new NamespacedKey(this, "wardenboss"));
+    }
+
+    @EventHandler public void onWardenAdd(EntityAddToWorldEvent e) {
+        if (!(e.getEntity() instanceof Warden w) || !getConfig().getBoolean("warden.boss", true)) return;
+        getServer().getScheduler().runTask(this, () -> {
+            if (!w.isValid()) return;
+            NamespacedKey key = new NamespacedKey(this, "wardenboss");
+            if (!w.getPersistentDataContainer().has(key)) buffWarden(w, key);
+            bossWardens.add(w.getUniqueId());
+        });
+    }
+
+    private void buffWarden(Warden w, NamespacedKey key) {
+        double ref = getConfig().getDouble("scaling.reference-power");
+        var near = w.getWorld().getNearbyPlayers(w.getLocation(), 64).stream().filter(p -> !p.isDead()).toList();
+        double avg = near.stream().mapToInt(p -> power(p).total()).average().orElse(ref);
+        double scale = Math.max(1, Math.min(getConfig().getDouble("scaling.max-scale"), avg / ref));
+        double hp = Math.min(1024, getConfig().getDouble("warden.base-health") * Math.pow(scale, getConfig().getDouble("scaling.health-exponent"))
+                * (1 + getConfig().getDouble("scaling.extra-player-health") * Math.max(0, near.size() - 1)));
+        w.getAttribute(Attribute.MAX_HEALTH).setBaseValue(hp);
+        w.setHealth(hp);
+        w.customName(text("The Deep Warden [Power " + Math.round(scale * ref) + "]", NamedTextColor.DARK_AQUA));
+        w.getPersistentDataContainer().set(key, PersistentDataType.BOOLEAN, true);
+        w.getPersistentDataContainer().set(new NamespacedKey(this, "wardenscale"), PersistentDataType.DOUBLE, scale);
+    }
+
+    private void tickWardens() {
+        for (UUID id : new ArrayList<>(bossWardens)) {
+            if (!(Bukkit.getEntity(id) instanceof Warden w) || !w.isValid()) { dropWardenBar(id); continue; }
+            double max = w.getAttribute(Attribute.MAX_HEALTH).getValue();
+            float progress = (float) Math.max(0, Math.min(1, w.getHealth() / max));
+            Component title = (w.customName() != null ? w.customName() : text("Warden", NamedTextColor.DARK_AQUA))
+                    .append(text("  " + Math.round(w.getHealth()) + " / " + Math.round(max), NamedTextColor.WHITE));
+            var color = progress > 0.5f ? net.kyori.adventure.bossbar.BossBar.Color.BLUE
+                    : progress > 0.25f ? net.kyori.adventure.bossbar.BossBar.Color.YELLOW : net.kyori.adventure.bossbar.BossBar.Color.RED;
+            var bar = wardenBars.computeIfAbsent(id, k ->
+                    net.kyori.adventure.bossbar.BossBar.bossBar(title, progress, color, net.kyori.adventure.bossbar.BossBar.Overlay.NOTCHED_10));
+            bar.name(title).progress(progress).color(color);
+            var viewers = wardenViewers.computeIfAbsent(id, k -> new HashSet<>());
+            var near = w.getWorld().getNearbyPlayers(w.getLocation(), 48);
+            for (Player p : near) { p.showBossBar(bar); viewers.add(p); }
+            viewers.removeIf(p -> {
+                if (near.contains(p)) return false;
+                p.hideBossBar(bar);
+                return true;
+            });
+        }
+    }
+
+    private void dropWardenBar(UUID id) {
+        bossWardens.remove(id);
+        var bar = wardenBars.remove(id);
+        var viewers = wardenViewers.remove(id);
+        if (bar != null && viewers != null) viewers.forEach(p -> p.hideBossBar(bar));
+    }
+
+    @EventHandler public void onWardenDeath(EntityDeathEvent e) {
+        if (!(e.getEntity() instanceof Warden w) || !isBossWarden(w)) return;
+        dropWardenBar(w.getUniqueId());
+        var hits = damage.remove(w.getUniqueId());
+        if (hits == null || hits.isEmpty()) return;
+        for (UUID id : hits.keySet()) {
+            give(id, fragmentItem("end", getConfig().getInt("warden.fragments")));
+            if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("warden.dragon-fragment-chance"))
+                give(id, fragmentItem("dragon", 1));
+            Stats st = stat(id);
+            st.name = name(id);
+            st.bosses++;
+        }
+        statsDirty = true;
+        startLootSession(hits, "warden", "WARDEN SLAIN", "The deep falls silent");
+    }
+
+    private void startLootSession(Map<UUID, Double> hits, String table, String title, String subtitle) {
+        if (timeLeft > 0) resolve();
+        meter = hits.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
+        rollLoot(table);
+        timeLeft = drops.isEmpty() ? 0 : getConfig().getInt("roll-seconds");
+        double total = meter.stream().mapToDouble(Map.Entry::getValue).sum();
+        for (var entry : meter) {
+            Player p = Bukkit.getPlayer(entry.getKey());
+            if (p == null) continue;
+            p.showTitle(Title.title(text(title, NamedTextColor.GOLD), text(subtitle, NamedTextColor.GRAY)));
+            p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
+            p.sendMessage(text("--- Damage Meter ---", NamedTextColor.GOLD));
+            int rank = 1;
+            for (var m : meter)
+                p.sendMessage(text(rank++ + ". " + name(m.getKey()) + "  " + Math.round(m.getValue())
+                        + " (" + Math.round(100 * m.getValue() / Math.max(1, total)) + "%)", NamedTextColor.YELLOW));
+            if (timeLeft > 0) getServer().getScheduler().runTaskLater(this, () -> open(p), 60);
+        }
+    }
+
+    // shrieker spam protection: one Warden per player per cooldown
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onWardenSpawn(CreatureSpawnEvent e) {
+        if (!(e.getEntity() instanceof Warden)) return;
+        var reason = e.getSpawnReason();
+        if (reason == CreatureSpawnEvent.SpawnReason.COMMAND || reason == CreatureSpawnEvent.SpawnReason.CUSTOM
+                || reason == CreatureSpawnEvent.SpawnReason.SPAWNER_EGG || reason == CreatureSpawnEvent.SpawnReason.EGG
+                || reason == CreatureSpawnEvent.SpawnReason.DISPENSE_EGG) return;
+        int cooldown = getConfig().getInt("warden.spawn-cooldown-seconds");
+        Location at = e.getLocation();
+        Player nearest = shriekOwner(at);
+        if (nearest == null)
+            nearest = at.getWorld().getNearbyPlayers(at, 64).stream()
+                    .min(Comparator.comparingDouble(p -> p.getLocation().distanceSquared(at))).orElse(null);
+        int total = getConfig().getInt("warden.warnings");
+        if (total > 0 && nearest != null) {
+            int[] w = warnings.get(nearest.getUniqueId());
+            int have = w == null ? 0 : w[0];
+            if (have < total) { // the shrieker is not done warning this player yet
+                if (getConfig().getBoolean("warden.log-spawns", true))
+                    getLogger().info("Warden spawn, reason " + reason + ": held back, warning " + have + "/" + total);
+                e.setCancelled(true);
+                return;
+            }
+        }
+        String key = nearest != null ? nearest.getUniqueId().toString() : "world:" + at.getWorld().getName();
+        long now = System.currentTimeMillis(), ready = wardenReady.getOrDefault(key, 0L);
+        boolean blocked = cooldown > 0 && now < ready;
+        if (getConfig().getBoolean("warden.log-spawns", true))
+            getLogger().info("Warden spawn, reason " + reason + " at " + at.getBlockX() + " " + at.getBlockY() + " " + at.getBlockZ()
+                    + (blocked ? ": blocked by cooldown" : ": allowed"));
+        if (blocked) {
+            e.setCancelled(true);
+            if (nearest != null)
+                nearest.sendMessage(text("The sculk stirs, but the Warden does not answer yet (" + ((ready - now) / 60000 + 1) + " min).", NamedTextColor.GRAY));
+            return;
+        }
+        wardenReady.put(key, now + cooldown * 1000L);
+        if (nearest != null) warnings.remove(nearest.getUniqueId());
+    }
+
+    // ---------- shrieker warnings ----------
+    @EventHandler public void onShriek(GenericGameEvent e) {
+        int total = getConfig().getInt("warden.warnings");
+        if (total <= 0 || !GameEvent.SHRIEK.equals(e.getEvent()) || !(e.getEntity() instanceof Player p)) return;
+        Location at = e.getLocation();
+        if (!(at.getBlock().getBlockData() instanceof SculkShrieker ss) || !ss.isCanSummon()) return;
+        long now = System.currentTimeMillis();
+        int[] w = warnings.computeIfAbsent(p.getUniqueId(), k -> new int[2]);
+        if (now - w[1] > getConfig().getInt("warden.warning-reset-seconds") * 1000L) w[0] = 0;
+        w[0] = Math.min(total, w[0] + 1);
+        w[1] = now;
+        shrieks.removeIf(sh -> now - sh.time() > 60000);
+        shrieks.add(new Shriek(p.getUniqueId(), now, at));
+        warn(p, w[0], total);
+    }
+
+    private Player shriekOwner(Location at) {
+        long now = System.currentTimeMillis();
+        for (int i = shrieks.size() - 1; i >= 0; i--) {
+            Shriek sh = shrieks.get(i);
+            if (now - sh.time() < 60000 && at.getWorld().equals(sh.where().getWorld()) && sh.where().distanceSquared(at) < 24 * 24) {
+                Player p = Bukkit.getPlayer(sh.player());
+                if (p != null) return p;
+            }
+        }
+        return null;
+    }
+
+    private void warn(Player p, int n, int total) {
+        String[] lines = {"Something stirs beneath the sculk...", "The air grows heavy.", "Your strength begins to drain away.",
+                "You can barely lift your weapon.", "IT HAS FOUND YOU."};
+        double f = (double) n / total;
+        boolean last = n >= total;
+        NamedTextColor color = last ? NamedTextColor.DARK_RED : f > 0.6 ? NamedTextColor.RED : f > 0.3 ? NamedTextColor.GOLD : NamedTextColor.YELLOW;
+        p.showTitle(Title.title(text("WARNING " + n + "/" + total, color),
+                text(lines[Math.max(0, Math.min(4, (int) Math.ceil(5.0 * n / total) - 1))], NamedTextColor.GRAY),
+                Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(600))));
+        p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_HEARTBEAT, 1.5f, (float) (0.6 + 0.4 * f));
+        if (!getConfig().getBoolean("warden.warning-effects", true)) return;
+        if (p.getGameMode() != GameMode.SURVIVAL && p.getGameMode() != GameMode.ADVENTURE) return;
+        int secs = 5 + 2 * n;
+        effect(p, PotionEffectType.DARKNESS, 10, 0);
+        if (n >= 2) effect(p, PotionEffectType.SLOWNESS, secs, last ? 1 : 0);
+        if (n >= 3) effect(p, PotionEffectType.WEAKNESS, secs, 0);
+        if (n >= 4) effect(p, PotionEffectType.MINING_FATIGUE, secs, 0);
+    }
+
+    private void seedWardenLoot() {
+        if (lootData.contains("warden")) return;
+        List<Map<String, Object>> list = new ArrayList<>();
+        list.add(entry(seedItem(Material.ECHO_SHARD, "Echo of the Deep", "UNCOMMON", 4), 100, "UNCOMMON"));
+        list.add(entry(seedItem(Material.SCULK_CATALYST, "Heart of the Sculk", "RARE", 2), 60, "RARE"));
+        list.add(entry(seedItem(Material.ENCHANTED_GOLDEN_APPLE, "Deep Blessing", "EPIC", 1), 35, "EPIC"));
+        list.add(entry(seedItem(Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, "Template of Silence", "LEGENDARY", 1), 20, "LEGENDARY"));
+        saveLoot("warden", list);
+    }
+
+    private ItemStack seedItem(Material m, String name, String rarity, int amount) {
+        ItemStack it = icon(m, text(name, color(rarity)), text(rarity, color(rarity)));
+        it.setAmount(amount);
+        return it;
     }
 
     // ---------- floating text above totems ----------
@@ -1185,9 +1405,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     // ---------- loot editor ----------
-    private void drawEditor(Inventory inv) {
+    private void drawEditor(Editor ed) {
+        Inventory inv = ed.inv;
         inv.clear();
-        var list = lootList();
+        var list = lootList(ed.table);
         for (int i = 0; i < Math.min(45, list.size()); i++) {
             var m = list.get(i);
             ItemStack view = ((ItemStack) m.get("item")).clone();
@@ -1200,6 +1421,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             view.setItemMeta(meta);
             inv.setItem(i, view);
         }
+        boolean dragon = ed.table.equals("items");
+        inv.setItem(45, icon(Material.DRAGON_HEAD, text("Dragon loot" + (dragon ? " (selected)" : ""), NamedTextColor.DARK_PURPLE)));
+        inv.setItem(46, icon(Material.SCULK_SHRIEKER, text("Warden loot" + (dragon ? "" : " (selected)"), NamedTextColor.DARK_AQUA)));
         inv.setItem(49, icon(Material.BOOK, text("Click an item in your inventory to add it", NamedTextColor.AQUA)));
     }
 
@@ -1207,8 +1431,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (!(e.getView().getTopInventory().getHolder() instanceof Editor ed)) return;
         e.setCancelled(true);
         if (!e.getWhoClicked().hasPermission("wyrmfall.admin")) return;
-        var list = lootList();
         int slot = e.getRawSlot();
+        if (slot == 45 || slot == 46) { ed.table = slot == 45 ? "items" : "warden"; drawEditor(ed); return; }
+        var list = lootList(ed.table);
         ItemStack clicked = e.getCurrentItem();
         if (slot >= 54) {
             if (clicked == null || clicked.getType().isAir()) return;
@@ -1222,8 +1447,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             else if (click.isLeftClick()) m.put("chance", Math.min(100, (int) m.get("chance") + 5));
             else if (click.isRightClick()) m.put("chance", Math.max(0, (int) m.get("chance") - 5));
         } else return;
-        saveLoot(list);
-        drawEditor(ed.inv);
+        saveLoot(ed.table, list);
+        drawEditor(ed);
     }
 
     // ---------- enrage ----------
@@ -1358,7 +1583,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private void open(Player p) {
         if (meter.stream().noneMatch(m -> m.getKey().equals(p.getUniqueId()))) return;
         Window w = new Window();
-        w.inv = Bukkit.createInventory(w, 54, text("Dragon Loot", NamedTextColor.DARK_PURPLE));
+        w.inv = Bukkit.createInventory(w, 54, text("Boss Loot", NamedTextColor.DARK_PURPLE));
         draw(w.inv, p.getUniqueId());
         p.openInventory(w.inv);
     }
@@ -1412,6 +1637,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private void tick() {
         tickTotems();
         tickHolograms();
+        tickWardens();
         tickStats();
         checkSchedule();
         if (timeLeft <= 0) return;
@@ -1558,7 +1784,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         h("event", "/wyrmfall event", "Roll a perch event for testing",
                 "Triggers the random event roll on the current dragon. At least one player must have damaged the dragon first.", "/wyrmfall event", true);
         h("loot", "/wyrmfall loot", "Edit the dragon loot table",
-                "Click an item in your own inventory to add it, with its custom data. Left-click an entry for +5% chance, right-click for -5%, shift-click to change rarity, press Q to remove it.", "/wyrmfall loot", true);
+                "Click an item in your own inventory to add it, with its custom data. Left-click an entry for +5% chance, right-click for -5%, shift-click to change rarity, press Q to remove it. Use the two buttons at the bottom to switch between dragon loot and warden loot.", "/wyrmfall loot", true);
         h("fragloot", "/wyrmfall fragloot", "Edit fragment rewards",
                 "Same as the loot editor but for fragment rewards, with tabs for End and Dragon. Left/right-click changes weight, shift-click doubles the amount, Q removes.", "/wyrmfall fragloot", true);
         h("totem", "/wyrmfall totem", "Build a ruin where you stand",
@@ -1593,7 +1819,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Fragments: /fragment opens the menu. Opening one costs XP levels and gives a reward.",
                     "Power level: /power shows yours. Totem monsters and bosses scale to the average power of the players nearby.",
                     "Boss totems: found inside vanilla structures. They hold a single scaled boss with a boss bar and drop better fragments.",
-                    "Leaderboard: /leaderboard ranks power, dragon kills, dragon damage, totems and bosses."))
+                    "Leaderboard: /leaderboard ranks power, dragon kills, dragon damage, totems and bosses.",
+                    "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -1673,7 +1900,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 if (s instanceof Player p) {
                     Editor ed = new Editor();
                     ed.inv = Bukkit.createInventory(ed, 54, text("Loot Editor", NamedTextColor.DARK_RED));
-                    drawEditor(ed.inv);
+                    drawEditor(ed);
                     p.openInventory(ed.inv);
                 }
             }

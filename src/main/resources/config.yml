@@ -111,3 +111,15 @@ boss-totem:
     "minecraft:fortress": 40
     "minecraft:bastion_remnant": 40
     "minecraft:end_city": 30
+warden:
+  boss: true                    # turn the vanilla Warden into a boss
+  base-health: 500              # at reference power, scales up with players (max 1024)
+  damage-multiplier: 1.0
+  damage-taken: 1.0
+  fragments: 3                  # Fragments of the End dropped
+  dragon-fragment-chance: 10
+  spawn-cooldown-seconds: 1800  # per player, stops shrieker spam. 0 = off
+  log-spawns: true              # prints the spawn reason to the console
+  warnings: 5                   # shrieks needed before the Warden answers (0 = vanilla)
+  warning-reset-seconds: 600    # warnings fade after this long without shrieking
+  warning-effects: true         # darkness, slowness, weakness and fatigue that build up
