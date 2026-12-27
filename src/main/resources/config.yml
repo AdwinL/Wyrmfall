@@ -123,3 +123,9 @@ warden:
   warnings: 5                   # shrieks needed before the Warden answers (0 = vanilla)
   warning-reset-seconds: 600    # warnings fade after this long without shrieking
   warning-effects: true         # darkness, slowness, weakness and fatigue that build up
+  warning-radius: 32            # only players this close to the shrieker see the warnings
+  event-interval-seconds: 40    # random boss events while fighting (half as long when enraged)
+  enrage-percent: 25
+  pulse-interval-seconds: 10    # sonic pulse when enraged
+  pulse-damage: 4
+  pulse-radius: 14

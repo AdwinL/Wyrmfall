@@ -68,9 +68,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private final Map<UUID, net.kyori.adventure.bossbar.BossBar> wardenBars = new HashMap<>();
     private final Map<UUID, Set<Player>> wardenViewers = new HashMap<>();
     private final Map<String, Long> wardenReady = new HashMap<>();
+    private final Set<UUID> enragedWardens = new HashSet<>();
+    private final Map<UUID, Long> wardenNextEvent = new HashMap<>();
     private final Map<UUID, long[]> warnings = new HashMap<>(); // player -> {count, last shriek millis}
     private record Shriek(UUID player, long time, Location where) {}
     private final List<Shriek> shrieks = new ArrayList<>();
+    private final Map<UUID, Long> cooldownNotice = new HashMap<>();
     private final Map<String, UUID> holos = new HashMap<>();
     private final Map<String, Component> holoText = new HashMap<>();
     private final Set<String> seenStructures = new HashSet<>();
@@ -156,7 +159,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         Entity victim = e.getEntity() instanceof EnderDragonPart p ? p.getParent() : e.getEntity();
         boolean storm = tagged(e.getDamager());
         if (storm && !(victim instanceof LivingEntity) ) { e.setCancelled(true); return; }
-        if (storm && victim instanceof EnderDragon && !(e.getDamager() instanceof Projectile f && f.getShooter() instanceof Player)) {
+        if (storm && (victim instanceof EnderDragon || victim instanceof Warden) && !(e.getDamager() instanceof Projectile f && f.getShooter() instanceof Player)) {
             e.setCancelled(true);
             return;
         }
@@ -186,6 +189,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             if (src instanceof Player p)
                 damage.computeIfAbsent(wd.getUniqueId(), k -> new HashMap<>())
                       .merge(p.getUniqueId(), Math.min(e.getFinalDamage(), wd.getHealth()), Double::sum);
+            double left = wd.getHealth() - e.getFinalDamage();
+            if (left > 0 && left <= wd.getAttribute(Attribute.MAX_HEALTH).getValue() * getConfig().getDouble("warden.enrage-percent") / 100)
+                enrageWarden(wd);
         }
     }
 
@@ -196,15 +202,15 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         startRoll(e.getEntity());
     }
 
-    private List<Player> fighters(EnderDragon d) {
+    private List<Player> fighters(LivingEntity d) {
         return damage.getOrDefault(d.getUniqueId(), Map.of()).keySet().stream().map(Bukkit::getPlayer)
                 .filter(p -> p != null && !p.isDead() && p.getWorld().equals(d.getWorld())).toList();
     }
 
-    private void startRoll(EnderDragon d) {
+    private void startRoll(LivingEntity d) {
         if (fighters(d).isEmpty()) return;
         nextEvent = System.currentTimeMillis() + getConfig().getInt("events.cooldown-seconds") * 1000L;
-        String[] names = {"WITHER CURSE", "ZOMBIE HORDE", "VOID GRAVITY", "LIGHTNING STORM", "HEAVY GRAVITY", "DRAGON'S MENDING",
+        String[] names = {"WITHER CURSE", "ZOMBIE HORDE", "VOID GRAVITY", "LIGHTNING STORM", "HEAVY GRAVITY", "BOSS MENDING",
                 "VOID MIST", "BLESSING OF THE END", "ENDERMAN AMBUSH", "ENDER WARP"};
         NamedTextColor[] colors = {NamedTextColor.DARK_GRAY, NamedTextColor.DARK_GREEN, NamedTextColor.LIGHT_PURPLE, NamedTextColor.YELLOW,
                 NamedTextColor.GRAY, NamedTextColor.RED, NamedTextColor.BLACK, NamedTextColor.AQUA, NamedTextColor.DARK_PURPLE, NamedTextColor.LIGHT_PURPLE};
@@ -224,7 +230,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         }, 0, 4);
     }
 
-    private void runEvent(EnderDragon d, int pick) {
+    private void runEvent(LivingEntity d, int pick) {
         List<Player> players = fighters(d);
         World w = d.getWorld();
         var random = ThreadLocalRandom.current();
@@ -244,7 +250,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             case 5 -> {
                 var max = d.getAttribute(Attribute.MAX_HEALTH).getValue();
                 if (!enraged.contains(d.getUniqueId())) d.setHealth(Math.min(max, d.getHealth() + max * 0.03));
-                players.forEach(p -> p.sendMessage(text("The dragon heals itself!", NamedTextColor.RED)));
+                players.forEach(p -> p.sendMessage(text("The boss heals itself!", NamedTextColor.RED)));
             }
             case 6 -> players.forEach(p -> effect(p, PotionEffectType.DARKNESS, 10, 0));
             case 7 -> players.forEach(p -> {
@@ -276,7 +282,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         }
     }
 
-    private void spawnHorde(EnderDragon d) {
+    private void spawnHorde(LivingEntity d) {
         clearHorde();
         World w = d.getWorld();
         int count = getConfig().getInt("events.zombies");
@@ -426,6 +432,48 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         w.customName(text("The Deep Warden [Power " + Math.round(scale * ref) + "]", NamedTextColor.DARK_AQUA));
         w.getPersistentDataContainer().set(key, PersistentDataType.BOOLEAN, true);
         w.getPersistentDataContainer().set(new NamespacedKey(this, "wardenscale"), PersistentDataType.DOUBLE, scale);
+        for (Player p : near) {
+            p.showTitle(Title.title(text("THE DEEP WARDEN AWAKENS", NamedTextColor.DARK_AQUA),
+                    text("Threat " + Math.round(scale * ref) + "  |  Party power " + Math.round(avg), NamedTextColor.GRAY)));
+            p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_EMERGE, 1.5f, 1f);
+        }
+    }
+
+    // ---------- warden enrage ----------
+    private void enrageWarden(Warden w) {
+        if (!enragedWardens.add(w.getUniqueId())) return;
+        for (Player p : w.getWorld().getNearbyPlayers(w.getLocation(), 48)) {
+            p.showTitle(Title.title(text("ENRAGED", NamedTextColor.DARK_RED), text("The Deep Warden is furious!", NamedTextColor.RED)));
+            p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_ROAR, 2f, 0.8f);
+        }
+        w.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 0));
+        int[] sec = {0};
+        getServer().getScheduler().runTaskTimer(this, task -> {
+            if (!w.isValid() || w.isDead()) { enragedWardens.remove(w.getUniqueId()); task.cancel(); return; }
+            sec[0]++;
+            if (sec[0] % Math.max(1, getConfig().getInt("enrage.meteor-interval-seconds")) == 0) meteorRain(w);
+            if (sec[0] % Math.max(2, getConfig().getInt("warden.pulse-interval-seconds")) == 0) sonicPulse(w);
+        }, 40, 20);
+    }
+
+    private void sonicPulse(Warden w) {
+        double radius = getConfig().getDouble("warden.pulse-radius", 14);
+        for (Player p : fighters(w))
+            if (p.getLocation().distanceSquared(w.getLocation()) <= radius * radius)
+                p.sendActionBar(text("The Warden gathers a sonic pulse - get away!", NamedTextColor.DARK_AQUA));
+        w.getWorld().playSound(w.getLocation(), Sound.ENTITY_WARDEN_SONIC_CHARGE, 2f, 1f);
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (!w.isValid()) return;
+            w.getWorld().playSound(w.getLocation(), Sound.ENTITY_WARDEN_SONIC_BOOM, 2f, 1f);
+            w.getWorld().spawnParticle(Particle.SONIC_BOOM, w.getLocation().add(0, 1.5, 0), 1);
+            for (Player p : fighters(w)) {
+                if (p.getLocation().distanceSquared(w.getLocation()) > radius * radius) continue;
+                p.damage(getConfig().getDouble("warden.pulse-damage", 4));
+                var away = p.getLocation().toVector().subtract(w.getLocation().toVector()).setY(0);
+                if (away.lengthSquared() > 0.01) p.setVelocity(away.normalize().multiply(1.2).setY(0.5));
+                effect(p, PotionEffectType.DARKNESS, 4, 0);
+            }
+        }, 30L);
     }
 
     private void tickWardens() {
@@ -448,11 +496,19 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 p.hideBossBar(bar);
                 return true;
             });
+            if (!fighters(w).isEmpty()) {
+                long now = System.currentTimeMillis();
+                long gap = Math.max(10, getConfig().getInt("warden.event-interval-seconds")) * 1000L / (enragedWardens.contains(id) ? 2 : 1);
+                long next = wardenNextEvent.computeIfAbsent(id, k -> now + gap);
+                if (now >= next) { wardenNextEvent.put(id, now + gap); startRoll(w); }
+            }
         }
     }
 
     private void dropWardenBar(UUID id) {
         bossWardens.remove(id);
+        enragedWardens.remove(id);
+        wardenNextEvent.remove(id);
         var bar = wardenBars.remove(id);
         var viewers = wardenViewers.remove(id);
         if (bar != null && viewers != null) viewers.forEach(p -> p.hideBossBar(bar));
@@ -528,8 +584,6 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     + (blocked ? ": blocked by cooldown" : ": allowed"));
         if (blocked) {
             e.setCancelled(true);
-            if (nearest != null)
-                nearest.sendMessage(text("The sculk stirs, but the Warden does not answer yet (" + ((ready - now) / 60000 + 1) + " min).", NamedTextColor.GRAY));
             return;
         }
         wardenReady.put(key, now + cooldown * 1000L);
@@ -542,6 +596,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (total <= 0 || !GameEvent.SHRIEK.equals(e.getEvent()) || !(e.getEntity() instanceof Player p)) return;
         Location at = e.getLocation();
         if (!(at.getBlock().getBlockData() instanceof SculkShrieker ss) || !ss.isCanSummon()) return;
+        long cd = System.currentTimeMillis(), readyAt = wardenReady.getOrDefault(p.getUniqueId().toString(), 0L);
+        if (getConfig().getInt("warden.spawn-cooldown-seconds") > 0 && cd < readyAt) {
+            if (cd - cooldownNotice.getOrDefault(p.getUniqueId(), 0L) > 60000) { // one quiet note per minute at most
+                cooldownNotice.put(p.getUniqueId(), cd);
+                p.sendMessage(text("The sculk is quiet. The Warden is still recovering (" + ((readyAt - cd) / 60000 + 1) + " min).", NamedTextColor.GRAY));
+            }
+            return;
+        }
         long now = System.currentTimeMillis();
         long[] w = warnings.computeIfAbsent(p.getUniqueId(), k -> new long[2]);
         if (now - w[1] > getConfig().getInt("warden.warning-reset-seconds") * 1000L) w[0] = 0;
@@ -549,7 +611,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         w[1] = now;
         shrieks.removeIf(sh -> now - sh.time() > 60000);
         shrieks.add(new Shriek(p.getUniqueId(), now, at));
-        warn(p, (int) w[0], total);
+        warn(p, at, (int) w[0], total);
     }
 
     private Player shriekOwner(Location at) {
@@ -564,23 +626,31 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         return null;
     }
 
-    private void warn(Player p, int n, int total) {
+    private void warn(Player p, Location at, int n, int total) {
         String[] lines = {"Something stirs beneath the sculk...", "The air grows heavy.", "Your strength begins to drain away.",
                 "You can barely lift your weapon.", "IT HAS FOUND YOU."};
         double f = (double) n / total;
         boolean last = n >= total;
         NamedTextColor color = last ? NamedTextColor.DARK_RED : f > 0.6 ? NamedTextColor.RED : f > 0.3 ? NamedTextColor.GOLD : NamedTextColor.YELLOW;
-        p.showTitle(Title.title(text("WARNING " + n + "/" + total, color),
-                text(lines[Math.max(0, Math.min(4, (int) Math.ceil(5.0 * n / total) - 1))], NamedTextColor.GRAY),
-                Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(600))));
-        p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_HEARTBEAT, 1.5f, (float) (0.6 + 0.4 * f));
-        if (!getConfig().getBoolean("warden.warning-effects", true)) return;
-        if (p.getGameMode() != GameMode.SURVIVAL && p.getGameMode() != GameMode.ADVENTURE) return;
+        String line = lines[Math.max(0, Math.min(4, (int) Math.ceil(5.0 * n / total) - 1))];
+        Component msg = Component.empty()
+                .append(text("[Shrieker] ", color).decoration(TextDecoration.BOLD, true))
+                .append(text("Warning " + n + "/" + total + " ", color))
+                .append(text("(" + p.getName() + ") ", NamedTextColor.DARK_GRAY))
+                .append(text(line, NamedTextColor.GRAY));
+        Set<Player> area = new LinkedHashSet<>(at.getWorld().getNearbyPlayers(at, getConfig().getDouble("warden.warning-radius", 32)));
+        area.add(p);
         int secs = 5 + 2 * n;
-        effect(p, PotionEffectType.DARKNESS, 10, 0);
-        if (n >= 2) effect(p, PotionEffectType.SLOWNESS, secs, last ? 1 : 0);
-        if (n >= 3) effect(p, PotionEffectType.WEAKNESS, secs, 0);
-        if (n >= 4) effect(p, PotionEffectType.MINING_FATIGUE, secs, 0);
+        for (Player q : area) {
+            q.sendMessage(msg);
+            q.playSound(q.getLocation(), Sound.ENTITY_WARDEN_HEARTBEAT, 1.5f, (float) (0.6 + 0.4 * f));
+            if (!getConfig().getBoolean("warden.warning-effects", true)) continue;
+            if (q.getGameMode() != GameMode.SURVIVAL && q.getGameMode() != GameMode.ADVENTURE) continue;
+            effect(q, PotionEffectType.DARKNESS, 10, 0);
+            if (n >= 2) effect(q, PotionEffectType.SLOWNESS, secs, last ? 1 : 0);
+            if (n >= 3) effect(q, PotionEffectType.WEAKNESS, secs, 0);
+            if (n >= 4) effect(q, PotionEffectType.MINING_FATIGUE, secs, 0);
+        }
     }
 
     private void seedWardenLoot() {
@@ -1549,7 +1619,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         p.sendMessage(text("Crystal shattered! Strength for 10 seconds.", NamedTextColor.GREEN));
     }
 
-    private void meteorRain(EnderDragon d) {
+    private void meteorRain(LivingEntity d) {
         World w = d.getWorld();
         var random = ThreadLocalRandom.current();
         var targets = new ArrayList<>(fighters(d));
@@ -1820,7 +1890,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Power level: /power shows yours. Totem monsters and bosses scale to the average power of the players nearby.",
                     "Boss totems: found inside vanilla structures. They hold a single scaled boss with a boss bar and drop better fragments.",
                     "Leaderboard: /leaderboard ranks power, dragon kills, dragon damage, totems and bosses.",
-                    "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown."))
+                    "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown. Once awake it rolls random events like the dragon, and below 25% health it enrages with meteors and sonic pulses."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -1892,8 +1962,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             case "list" -> s.sendMessage("Spawn times: " + times + " (now " + LocalTime.now(zone()).format(HHMM) + ", " + zone() + ")");
             case "spawn" -> s.sendMessage(spawnDragon() ? "Respawn started." : "Could not spawn (see console).");
             case "event" -> {
-                for (World w : Bukkit.getWorlds())
+                for (World w : Bukkit.getWorlds()) {
                     for (EnderDragon d : w.getEntitiesByClass(EnderDragon.class)) startRoll(d);
+                    for (Warden wd : w.getEntitiesByClass(Warden.class)) startRoll(wd);
+                }
                 s.sendMessage("Event roll requested (players must have hit the dragon).");
             }
             case "loot" -> {
