@@ -195,6 +195,7 @@ fishing:
   rounds: 3
   speed-ticks: 3              # lower is faster
   timeout-seconds: 20
+  rod-enchant-strength: 1.0   # scales the fishing rod enchant bonuses (0 turns them off)
   zone-bonus-levels: 15       # +1 slot of green zone per this many Angler levels
   tournament:
     enabled: true

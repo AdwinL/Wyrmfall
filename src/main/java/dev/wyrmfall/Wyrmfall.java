@@ -75,7 +75,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         public Inventory getInventory() { return inv; }
     }
     static final class FishGame implements InventoryHolder {
-        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over; Location spot;
+        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over; Location spot; Map<String, Integer> rod = Map.of();
         int rounds, period, ticks, round, pos, dir = 1, zone, size, hits, perfects;
         int[] results = new int[5];
         public Inventory getInventory() { return inv; }
@@ -1435,19 +1435,23 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (p.getOpenInventory().getTopInventory().getHolder() instanceof FishGame) return;
         ItemStack base = it.getItemStack().clone();
         Location spot = e.getHook().getLocation().clone();
+        ItemStack rodItem = p.getInventory().getItemInMainHand().getType() == Material.FISHING_ROD ? p.getInventory().getItemInMainHand() : p.getInventory().getItemInOffHand();
+        Map<String, Integer> rod = rodItem.getType() == Material.FISHING_ROD ? customEnchants(rodItem) : Map.of();
         it.remove();
         e.setExpToDrop(0);
-        getServer().getScheduler().runTask(this, () -> { if (p.isOnline()) startFishGame(p, base, spot); });
+        getServer().getScheduler().runTask(this, () -> { if (p.isOnline()) startFishGame(p, base, spot, rod); });
     }
 
-    private void startFishGame(Player p, ItemStack base, Location spot) {
+    private void startFishGame(Player p, ItemStack base, Location spot, Map<String, Integer> rod) {
         FishGame g = new FishGame();
         g.p = p;
         g.spot = spot;
+        g.rod = rod;
         g.catchItem = base;
         g.rounds = Math.max(1, Math.min(5, getConfig().getInt("fishing.rounds", 3)));
         g.period = Math.max(1, getConfig().getInt("fishing.speed-ticks", 3));
         g.size = Math.min(5, 3 + jobLevel(stat(p.getUniqueId()).anglerXp) / Math.max(1, getConfig().getInt("fishing.zone-bonus-levels", 15)));
+        g.size = Math.min(6, g.size + (int) Math.round(((rod.getOrDefault("steadyhand", 0) + 1) / 2) * rodStrength()));
         g.zone = ThreadLocalRandom.current().nextInt(0, 9 - g.size + 1);
         g.inv = Bukkit.createInventory(g, 27, text("Reel it in!", NamedTextColor.AQUA));
         drawFish(g);
@@ -1669,11 +1673,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 || (want.equals("SALT") && List.of("OCEAN", "DEEP").contains(here));
     }
 
-    private Fish pickFish(Location at, int hits, int perfects, int level) {
+    private double rodStrength() { return getConfig().getDouble("fishing.rod-enchant-strength", 1.0); }
+
+    private Fish pickFish(Location at, int hits, int perfects, int level, Map<String, Integer> rod) {
         World w = at.getWorld();
         String here = habitatAt(at);
         boolean night = w.getTime() >= 13000, rain = w.hasStorm();
-        double luck = 1 + 0.25 * (hits - 1) + 0.15 * perfects + 0.02 * level;
+        double luck = 1 + 0.25 * (hits - 1) + 0.15 * perfects + 0.02 * level + 0.15 * rod.getOrDefault("luckycast", 0) * rodStrength();
         double[] base = {60, 25, 10, 4, 1};
         List<Fish> pool = new ArrayList<>();
         List<Double> weights = new ArrayList<>();
@@ -1682,6 +1688,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             if (!habitatMatches(f.habitat(), here)) continue;
             if ((f.time().equals("DAY") && night) || (f.time().equals("NIGHT") && !night) || (f.time().equals("RAIN") && !rain)) continue;
             double wgt = base[f.rarity()] * (f.rarity() >= 2 ? luck : 1.0);
+            if (!f.time().equals("ANY")) wgt *= 1 + 0.25 * rod.getOrDefault("tidewatcher", 0) * rodStrength();
             pool.add(f);
             weights.add(wgt);
             total += wgt;
@@ -1723,10 +1730,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             give(p.getUniqueId(), g.catchItem);
             p.sendMessage(text("You reeled in ", NamedTextColor.AQUA).append(g.catchItem.effectiveName()).append(text("!", NamedTextColor.AQUA)));
         } else {
-            Fish f = pickFish(g.spot != null ? g.spot : p.getLocation(), g.hits, g.perfects, lvl);
+            Fish f = pickFish(g.spot != null ? g.spot : p.getLocation(), g.hits, g.perfects, lvl, g.rod);
             String size = g.hits >= 3 ? "Prized" : g.hits == 2 ? "Fine" : "";
-            double mult = 0.7 + 0.15 * g.hits + 0.05 * g.perfects + 0.012 * lvl;
-            boolean trophy = g.hits >= 3 && random.nextDouble(100) < 2 + 0.2 * lvl;
+            double mult = 0.7 + 0.15 * g.hits + 0.05 * g.perfects + 0.012 * lvl + 0.03 * g.rod.getOrDefault("trophyhunter", 0) * rodStrength();
+            boolean trophy = g.hits >= 3 && random.nextDouble(100) < 2 + 0.2 * lvl + 1.5 * g.rod.getOrDefault("trophyhunter", 0) * rodStrength();
             if (trophy) { mult *= 1.4; size = "Trophy"; }
             double len = Math.round((f.min() + random.nextDouble() * (f.max() - f.min())) * mult * 10) / 10.0;
             give(p.getUniqueId(), fishItem(f, len, size, p.getName(), trophy));
@@ -1739,9 +1746,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             p.sendMessage(text("You caught a " + (size.isEmpty() ? "" : size + " ") + f.name() + "! " + len + " cm  [" + RARITIES[f.rarity()] + "]", RARITY_COLORS[f.rarity()]));
             if (isNew) discovered(p, st, f);
             bonusXp = 3 * f.rarity();
-            submitTournament(p, f, len);
+            submitTournament(p, f, len, 1 + 0.03 * g.rod.getOrDefault("anglersgrace", 0) * rodStrength());
         }
-        gainXp(p, st, "angler", 10 * g.hits + 3 * g.perfects + bonusXp);
+        gainXp(p, st, "angler", (int) Math.round((10 * g.hits + 3 * g.perfects + bonusXp) * (1 + 0.1 * g.rod.getOrDefault("anglersgrace", 0) * rodStrength())));
         statsDirty = true;
     }
 
@@ -1922,8 +1929,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         return tourScores.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
     }
 
-    private void submitTournament(Player p, Fish f, double len) {
-        double pts = Math.round((len / f.max() * 100 + new int[]{0, 5, 15, 30, 50}[f.rarity()]) * 10) / 10.0;
+    private void submitTournament(Player p, Fish f, double len, double bonus) {
+        double pts = Math.round((len / f.max() * 100 + new int[]{0, 5, 15, 30, 50}[f.rarity()]) * bonus * 10) / 10.0;
         if (tourEnd <= 0 || pts <= tourScores.getOrDefault(p.getUniqueId(), 0.0)) return;
         tourScores.put(p.getUniqueId(), pts);
         p.sendMessage(text("Tournament entry: " + f.name() + " " + len + " cm = " + pts + " points", NamedTextColor.AQUA));
