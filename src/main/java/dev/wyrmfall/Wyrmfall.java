@@ -20,6 +20,9 @@ import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.*;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.block.Block;
+import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.entity.EntityShootBowEvent;
+import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.generator.structure.GeneratedStructure;
 import org.bukkit.util.BoundingBox;
@@ -64,6 +67,23 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private File fragFile;
     private final List<EnderCrystal> crystals = new ArrayList<>();
     private final Set<String> bossTotems = new HashSet<>();
+    private static final String[] TIERS = {"", "Fine", "Superior", "Masterwork", "Legendary"};
+    private static final NamedTextColor[] TIER_COLORS = {NamedTextColor.WHITE, NamedTextColor.GREEN, NamedTextColor.BLUE, NamedTextColor.DARK_PURPLE, NamedTextColor.GOLD};
+    private boolean warnedApply;
+    static final class JobMenu implements InventoryHolder {
+        Inventory inv;
+        public Inventory getInventory() { return inv; }
+    }
+    static final class FishGame implements InventoryHolder {
+        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over;
+        int rounds, period, ticks, round, pos, dir = 1, zone, size, hits, perfects;
+        int[] results = new int[5];
+        public Inventory getInventory() { return inv; }
+    }
+    private long tourStart, tourEnd;
+    private int lastTourKey = -1;
+    private final Map<UUID, Double> tourScores = new HashMap<>();
+    private net.kyori.adventure.bossbar.BossBar tourBar;
     private final Set<UUID> bossWardens = new HashSet<>();
     private final Map<UUID, net.kyori.adventure.bossbar.BossBar> wardenBars = new HashMap<>();
     private final Map<UUID, Set<Player>> wardenViewers = new HashMap<>();
@@ -84,6 +104,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private int statTick;
     static final class Stats {
         String name = "?"; int power, dragonKills, totems, bosses; double damage;
+        int pity, fishCaught, tournamentWins, smithXp, anglerXp; double biggestFish;
     }
     record Power(int total, int offense, int defense, int enchants, int custom, int vanillaLevels, int customLevels) {}
     static final class Board implements InventoryHolder {
@@ -103,6 +124,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     static final class Encounter {
         Location totem; int wave; long started = System.currentTimeMillis();
         boolean boss; int players = 1; double power, scale = 1; Mob bossMob;
+        String bossType = ""; int ticks, phase; boolean shielded;
+        final List<Mob> adds = new ArrayList<>();
         net.kyori.adventure.bossbar.BossBar bar;
         final Set<Player> viewers = new HashSet<>();
         final List<Mob> mobs = new ArrayList<>();
@@ -123,6 +146,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         saveDefaultConfig();
         pendingFile = new File(getDataFolder(), "pending.yml");
         pending = YamlConfiguration.loadConfiguration(pendingFile);
+        saveResource("ae-enchants-example.yml", false);
         loadLoot();
         seedWardenLoot();
         loadFragLoot();
@@ -157,6 +181,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     @EventHandler(ignoreCancelled = true)
     public void onHit(EntityDamageByEntityEvent e) {
         Entity victim = e.getEntity() instanceof EnderDragonPart p ? p.getParent() : e.getEntity();
+        {
+            int t = 0;
+            if (e.getDamager() instanceof Player pl && isWeapon(pl.getInventory().getItemInMainHand().getType())) t = tierOf(pl.getInventory().getItemInMainHand());
+            else if (e.getDamager() instanceof Projectile pj) t = pj.getPersistentDataContainer().getOrDefault(nk("tier"), PersistentDataType.INTEGER, 0);
+            if (t > 0 && getConfig().getBoolean("jobs.enabled", true))
+                e.setDamage(e.getDamage() * (1 + t * getConfig().getDouble("tiers.damage-per-tier", 0.08)));
+        }
         boolean storm = tagged(e.getDamager());
         if (storm && !(victim instanceof LivingEntity) ) { e.setCancelled(true); return; }
         if (storm && (victim instanceof EnderDragon || victim instanceof Warden) && !(e.getDamager() instanceof Projectile f && f.getShooter() instanceof Player)) {
@@ -736,7 +767,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 customPts += ae.getValue() * getConfig().getDouble("power.ae-overrides." + ae.getKey(), getConfig().getDouble("power.ae-per-level"));
             }
         }
-        int offense = (int) Math.round(dps * getConfig().getDouble("power.weight-damage"));
+        int offense = (int) Math.round(dps * getConfig().getDouble("power.weight-damage") + tierOf(p.getInventory().getItemInMainHand()) * getConfig().getDouble("power.weight-tier", 20));
         int defense = (int) Math.round(armor * getConfig().getDouble("power.weight-armor") + tough * getConfig().getDouble("power.weight-toughness")
                 + Math.max(0, hp - 20) * getConfig().getDouble("power.weight-health"));
         int ench = (int) Math.round(vanilla * getConfig().getDouble("power.weight-enchant-level"));
@@ -823,6 +854,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             st.totems = sec.getInt("totems");
             st.bosses = sec.getInt("bosses");
             st.damage = sec.getDouble("damage");
+            st.pity = sec.getInt("pity"); st.fishCaught = sec.getInt("caught"); st.tournamentWins = sec.getInt("wins");
+            st.smithXp = sec.getInt("smith"); st.anglerXp = sec.getInt("angler"); st.biggestFish = sec.getDouble("biggest");
             stats.put(UUID.fromString(id), st);
         }
     }
@@ -833,6 +866,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             String b = id + ".";
             y.set(b + "name", st.name); y.set(b + "power", st.power); y.set(b + "dragon", st.dragonKills);
             y.set(b + "totems", st.totems); y.set(b + "bosses", st.bosses); y.set(b + "damage", st.damage);
+            y.set(b + "pity", st.pity); y.set(b + "caught", st.fishCaught); y.set(b + "wins", st.tournamentWins);
+            y.set(b + "smith", st.smithXp); y.set(b + "angler", st.anglerXp); y.set(b + "biggest", st.biggestFish);
         });
         try { y.save(statsFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
         statsDirty = false;
@@ -841,13 +876,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private static double value(Stats st, String cat) {
         return switch (cat) {
             case "power" -> st.power; case "dragon" -> st.dragonKills; case "damage" -> st.damage;
-            case "totems" -> st.totems; default -> st.bosses;
+            case "totems" -> st.totems; case "fish" -> st.biggestFish; case "caught" -> st.fishCaught; case "wins" -> st.tournamentWins; default -> st.bosses;
         };
     }
 
     private void openBoard(Player p, String cat) {
         Board b = new Board();
-        b.cat = Arrays.stream(CATS).anyMatch(c -> c[0].equals(cat)) ? cat : "power";
+        b.cat = cats().stream().anyMatch(c -> c[0].equals(cat)) ? cat : "power";
         b.inv = Bukkit.createInventory(b, 54, text("Wyrmfall Leaderboard", NamedTextColor.GOLD));
         drawBoard(b, p);
         p.openInventory(b.inv);
@@ -856,9 +891,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private void drawBoard(Board b, Player viewer) {
         Inventory inv = b.inv;
         inv.clear();
-        for (int i = 0; i < CATS.length; i++) {
-            boolean on = CATS[i][0].equals(b.cat);
-            inv.setItem(2 + i, icon(Material.valueOf(CATS[i][2]), text(CATS[i][1] + (on ? " (selected)" : ""), on ? NamedTextColor.GOLD : NamedTextColor.WHITE),
+        var cl = cats();
+        for (int i = 0; i < cl.size(); i++) {
+            boolean on = cl.get(i)[0].equals(b.cat);
+            inv.setItem(1 + i, icon(Material.valueOf(cl.get(i)[2]), text(cl.get(i)[1] + (on ? " (selected)" : ""), on ? NamedTextColor.GOLD : NamedTextColor.WHITE),
                     text("Click to view", NamedTextColor.GRAY)));
         }
         var rows = stats.entrySet().stream().filter(e -> value(e.getValue(), b.cat) > 0)
@@ -869,7 +905,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         for (int i = 0; i < Math.min(10, rows.size()); i++) {
             var e = rows.get(i);
             ItemStack head = icon(Material.PLAYER_HEAD, text("#" + (i + 1) + " " + e.getValue().name, i == 0 ? NamedTextColor.GOLD : NamedTextColor.YELLOW),
-                    text(String.valueOf(Math.round(value(e.getValue(), b.cat))), NamedTextColor.GRAY));
+                    text(fmt(b.cat, value(e.getValue(), b.cat)), NamedTextColor.GRAY));
             SkullMeta sm = (SkullMeta) head.getItemMeta();
             sm.setOwningPlayer(Bukkit.getOfflinePlayer(e.getKey()));
             head.setItemMeta(sm);
@@ -877,14 +913,15 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         }
         Stats mine = stats.getOrDefault(viewer.getUniqueId(), new Stats());
         inv.setItem(49, icon(Material.COMPASS, text(rank > 0 ? "Your rank: #" + rank : "You are not ranked yet", NamedTextColor.AQUA),
-                text("Your value: " + Math.round(value(mine, b.cat)), NamedTextColor.GRAY)));
+                text("Your value: " + fmt(b.cat, value(mine, b.cat)), NamedTextColor.GRAY)));
     }
 
     @EventHandler public void onBoardClick(InventoryClickEvent e) {
         if (!(e.getView().getTopInventory().getHolder() instanceof Board b)) return;
         e.setCancelled(true);
-        int i = e.getRawSlot() - 2;
-        if (i >= 0 && i < CATS.length && e.getWhoClicked() instanceof Player p) { b.cat = CATS[i][0]; drawBoard(b, p); }
+        var cl = cats();
+        int i = e.getRawSlot() - 1;
+        if (i >= 0 && i < cl.size() && e.getWhoClicked() instanceof Player p) { b.cat = cl.get(i)[0]; drawBoard(b, p); }
     }
 
     private void finishEncounter(Encounter en, List<Player> near) {
@@ -1035,8 +1072,134 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         return totem.clone().add(0, 2, 0);
     }
 
+    // ---------- boss totem bosses and their mechanics ----------
+    private List<Player> around(Entity e, double r) {
+        return new ArrayList<>(e.getWorld().getNearbyPlayers(e.getLocation(), r).stream()
+                .filter(p -> !p.isDead() && (p.getGameMode() == GameMode.SURVIVAL || p.getGameMode() == GameMode.ADVENTURE)).toList());
+    }
+
+    private static void ring(Location c, double r, Particle type) {
+        for (int i = 0; i < 24; i++) {
+            double a = 2 * Math.PI * i / 24;
+            c.getWorld().spawnParticle(type, c.getX() + r * Math.cos(a), c.getY() + 0.2, c.getZ() + r * Math.sin(a), 1, 0, 0, 0, 0);
+        }
+    }
+
+    private void bossMechanic(Encounter en) {
+        Mob b = en.bossMob;
+        en.ticks++;
+        double dmg = getConfig().getDouble("boss-totem.mechanic-damage", 6) * Math.sqrt(en.scale);
+        switch (en.bossType) {
+            case "tyrant" -> { if (en.ticks % 8 == 0) slam(b, dmg); }
+            case "caller" -> { if (en.ticks % 10 == 0) lightningBarrage(b, dmg); }
+            case "reaper" -> { if (en.ticks % 6 == 0) soulDrain(b); }
+            case "rampager" -> { if (en.ticks % 9 == 0) stampede(b); }
+            case "king" -> shieldPhase(en);
+            default -> { }
+        }
+    }
+
+    private void slam(Mob b, double dmg) {
+        Location c = b.getLocation().clone();
+        b.getWorld().playSound(c, Sound.ENTITY_RAVAGER_ROAR, 1.5f, 0.7f);
+        int[] t = {0};
+        getServer().getScheduler().runTaskTimer(this, task -> {
+            ring(c, 5, Particle.FLAME);
+            if (++t[0] < 6) return;
+            task.cancel();
+            c.getWorld().playSound(c, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 0.8f);
+            c.getWorld().spawnParticle(Particle.EXPLOSION, c, 6, 2, 0.2, 2);
+            for (Player p : c.getWorld().getNearbyPlayers(c, 5)) {
+                p.damage(dmg);
+                p.setVelocity(new org.bukkit.util.Vector(0, 0.7, 0));
+            }
+        }, 0, 5);
+    }
+
+    private void lightningBarrage(Mob b, double dmg) {
+        var random = ThreadLocalRandom.current();
+        List<Player> targets = around(b, 30);
+        Collections.shuffle(targets);
+        for (Player t : targets.subList(0, Math.min(5, targets.size()))) {
+            Location spot = t.getLocation().add(random.nextDouble(-2, 2), 0, random.nextDouble(-2, 2));
+            int[] n = {0};
+            getServer().getScheduler().runTaskTimer(this, task -> {
+                ring(spot, 2.5, Particle.ELECTRIC_SPARK);
+                if (++n[0] < 8) return;
+                task.cancel();
+                spot.getWorld().strikeLightningEffect(spot);
+                for (Player p : spot.getWorld().getNearbyPlayers(spot, 2.5)) p.damage(dmg);
+            }, 0, 5);
+        }
+    }
+
+    private void soulDrain(Mob b) {
+        int hit = 0;
+        for (Player p : around(b, 7)) { effect(p, PotionEffectType.WITHER, 4, 0); hit++; }
+        b.getWorld().spawnParticle(Particle.SOUL, b.getLocation().add(0, 1, 0), 40, 3, 0.5, 3, 0.02);
+        b.getWorld().playSound(b.getLocation(), Sound.ENTITY_WITHER_AMBIENT, 1f, 0.7f);
+        if (hit > 0) {
+            double max = b.getAttribute(Attribute.MAX_HEALTH).getValue();
+            b.setHealth(Math.min(max, b.getHealth() + max * 0.02 * hit));
+        }
+    }
+
+    private void stampede(Mob b) {
+        List<Player> targets = around(b, 30);
+        if (targets.isEmpty()) return;
+        Player t = targets.get(ThreadLocalRandom.current().nextInt(targets.size()));
+        b.getWorld().playSound(b.getLocation(), Sound.ENTITY_RAVAGER_ROAR, 1.5f, 0.8f);
+        t.sendActionBar(text("The Rampager charges at you!", NamedTextColor.RED));
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (!b.isValid() || !t.isOnline()) return;
+            var dir = t.getLocation().toVector().subtract(b.getLocation().toVector()).setY(0);
+            if (dir.lengthSquared() < 0.01) return;
+            b.setVelocity(dir.normalize().multiply(1.6).setY(0.45));
+        }, 20L);
+    }
+
+    private void shieldPhase(Encounter en) {
+        Mob b = en.bossMob;
+        if (en.shielded) {
+            en.adds.removeIf(m -> !m.isValid());
+            if (en.adds.isEmpty()) {
+                en.shielded = false;
+                b.setInvulnerable(false);
+                around(b, 40).forEach(p -> p.sendMessage(text("The shield shatters! Strike now!", NamedTextColor.GREEN)));
+            }
+            return;
+        }
+        double frac = b.getHealth() / b.getAttribute(Attribute.MAX_HEALTH).getValue();
+        double[] thresholds = {0.66, 0.33};
+        if (en.phase < thresholds.length && frac <= thresholds[en.phase]) {
+            en.phase++;
+            en.shielded = true;
+            b.setInvulnerable(true);
+            int n = getConfig().getInt("boss-totem.shield-adds", 5) + 2 * (en.players - 1);
+            for (int i = 0; i < n; i++) {
+                Mob m = spawnAdd(en);
+                if (m != null) en.adds.add(m);
+            }
+            around(b, 40).forEach(p -> p.sendMessage(text("The Hollow King raises a shield! Slay its thralls to break it.", NamedTextColor.RED)));
+        }
+    }
+
+    private Mob spawnAdd(Encounter en) {
+        World w = en.totem.getWorld();
+        EntityType[] pool = {EntityType.ZOMBIE, EntityType.SKELETON, EntityType.HUSK, EntityType.STRAY, EntityType.SPIDER};
+        if (!(w.spawnEntity(spawnSpot(en.totem), pool[ThreadLocalRandom.current().nextInt(pool.length)]) instanceof Mob mob)) return null;
+        var hp = mob.getAttribute(Attribute.MAX_HEALTH);
+        hp.setBaseValue(Math.min(1024, hp.getBaseValue() * getConfig().getDouble("totem.health-multiplier") * Math.sqrt(en.scale)));
+        mob.setHealth(hp.getValue());
+        mob.customName(text("Warden's thrall", NamedTextColor.RED));
+        tagMob(mob);
+        en.mobs.add(mob);
+        return mob;
+    }
+
     private void tagMob(Mob mob) {
         mob.setRemoveWhenFarAway(false);
+        if (getConfig().getBoolean("totem.glow", true)) mob.setGlowing(true);
         mob.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0));
         mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemmob"), PersistentDataType.BOOLEAN, true);
     }
@@ -1045,19 +1208,28 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         World w = en.totem.getWorld();
         var random = ThreadLocalRandom.current();
         double ref = getConfig().getDouble("scaling.reference-power");
-        EntityType[] bosses = {EntityType.VINDICATOR, EntityType.RAVAGER, EntityType.WITHER_SKELETON, EntityType.EVOKER};
-        if (w.spawnEntity(spawnSpot(en.totem), bosses[random.nextInt(bosses.length)]) instanceof Mob mob) {
+        String[][] defs = {
+                {"tyrant", "VINDICATOR", "Ruin Tyrant", "Watch the glowing circles on the ground. It slams them!"},
+                {"caller", "EVOKER", "Storm Caller", "Lightning follows you. Keep moving when the sparks appear!"},
+                {"reaper", "WITHER_SKELETON", "Soul Reaper", "Stay away from it. Its aura withers you and heals it!"},
+                {"rampager", "RAVAGER", "Rampager", "It roars before it charges. Step aside!"},
+                {"king", "HUSK", "Hollow King", "At low health it raises a shield. Slay its thralls to break it!"}};
+        String[] def = defs[random.nextInt(defs.length)];
+        en.bossType = def[0];
+        if (w.spawnEntity(spawnSpot(en.totem), EntityType.valueOf(def[1])) instanceof Mob mob) {
             double hp = Math.min(1024, getConfig().getDouble("boss-totem.base-health") * Math.pow(en.scale, getConfig().getDouble("scaling.health-exponent"))
                     * (1 + getConfig().getDouble("scaling.extra-player-health") * (en.players - 1)));
             mob.getAttribute(Attribute.MAX_HEALTH).setBaseValue(hp);
             mob.setHealth(hp);
             var dmg = mob.getAttribute(Attribute.ATTACK_DAMAGE);
             if (dmg != null) dmg.setBaseValue(dmg.getBaseValue() * Math.pow(en.scale, getConfig().getDouble("scaling.damage-exponent")));
-            mob.customName(text("Ruin Warden [Power " + Math.round(en.scale * ref) + "]", NamedTextColor.GOLD));
+            mob.customName(text(def[2] + " [Power " + Math.round(en.scale * ref) + "]", NamedTextColor.GOLD));
+            for (Player n : w.getNearbyPlayers(en.totem, 40)) n.sendMessage(text("[" + def[2] + "] ", NamedTextColor.GOLD).append(text(def[3], NamedTextColor.GRAY)));
             mob.setCustomNameVisible(true);
             mob.setGlowing(true);
             tagMob(mob);
             mob.getPersistentDataContainer().set(new NamespacedKey(this, "structureboss"), PersistentDataType.BOOLEAN, true);
+            mob.getPersistentDataContainer().set(new NamespacedKey(this, "bosstype"), PersistentDataType.STRING, def[0]);
             en.mobs.add(mob);
             en.bossMob = mob;
         }
@@ -1072,6 +1244,420 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 tagMob(mob);
                 en.mobs.add(mob);
             }
+    }
+
+    // ---------- jobs and weapon tiers ----------
+    private NamespacedKey nk(String k) { return new NamespacedKey(this, k); }
+
+    private static boolean isWeapon(Material m) {
+        String n = m.name();
+        return n.endsWith("_SWORD") || n.endsWith("_AXE") || n.endsWith("_SPEAR") || n.equals("BOW") || n.equals("CROSSBOW") || n.equals("TRIDENT") || n.equals("MACE");
+    }
+
+    private int tierOf(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return 0;
+        return item.getItemMeta().getPersistentDataContainer().getOrDefault(nk("tier"), PersistentDataType.INTEGER, 0);
+    }
+
+    private int jobLevel(int xp) { return Math.min(getConfig().getInt("jobs.max-level", 50), (int) Math.sqrt(xp / 25.0)); }
+
+    private void gainXp(Player p, Stats st, String job, int amount) {
+        boolean smith = job.equals("smith");
+        int before = jobLevel(smith ? st.smithXp : st.anglerXp);
+        if (smith) st.smithXp += amount; else st.anglerXp += amount;
+        int after = jobLevel(smith ? st.smithXp : st.anglerXp);
+        statsDirty = true;
+        if (after > before) {
+            p.sendMessage(text((smith ? "Blacksmith" : "Angler") + " level " + after + "!", NamedTextColor.GOLD));
+            p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1.2f);
+        }
+    }
+
+    private double forgeChance(int level) {
+        return Math.min(95, getConfig().getDouble("jobs.blacksmith.base-chance", 5) + getConfig().getDouble("jobs.blacksmith.per-level", 1.0) * level);
+    }
+
+    private int rollTier(int smithLevel) {
+        double chance = forgeChance(smithLevel);
+        int tier = 0;
+        var random = ThreadLocalRandom.current();
+        while (tier < 4 && random.nextDouble(100) < chance) { tier++; chance /= 2; }
+        return tier;
+    }
+
+    private ItemStack applyTier(ItemStack item, int tier, Component baseName) {
+        if (tier <= 0 && baseName == null) return item;
+        ItemMeta meta = item.getItemMeta();
+        meta.getPersistentDataContainer().set(nk("tier"), PersistentDataType.INTEGER, tier);
+        NamedTextColor c = TIER_COLORS[tier];
+        Component base = baseName != null ? baseName : Component.translatable(item.getType().translationKey());
+        meta.itemName((tier > 0 ? Component.text(TIERS[tier] + " ", c) : Component.empty()).append(base.colorIfAbsent(c)));
+        if (tier > 0) {
+            List<Component> lore = new ArrayList<>(meta.hasLore() ? meta.lore() : List.of());
+            lore.add(0, text("Tier: " + TIERS[tier] + " (+" + Math.round(tier * getConfig().getDouble("tiers.damage-per-tier", 0.08) * 100) + "% damage)", c));
+            meta.lore(lore);
+        }
+        if (tier >= 3) meta.setEnchantmentGlintOverride(true);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    @EventHandler public void onCraft(CraftItemEvent e) {
+        if (!getConfig().getBoolean("jobs.enabled", true) || !(e.getWhoClicked() instanceof Player p)) return;
+        ItemStack result = e.getCurrentItem();
+        if (result == null || !isWeapon(result.getType())) return;
+        Stats st = stat(p.getUniqueId());
+        st.name = p.getName();
+        int tier = e.isShiftClick() ? 0 : rollTier(jobLevel(st.smithXp));
+        if (tier > 0) {
+            ItemStack forged = applyTier(result.clone(), tier, null);
+            e.setCurrentItem(forged);
+            p.sendMessage(text("Your skill as a blacksmith forged a ", NamedTextColor.YELLOW).append(forged.effectiveName()).append(text("!", NamedTextColor.YELLOW)));
+            p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_USE, 1f, 1.4f);
+        }
+        gainXp(p, st, "smith", getConfig().getInt("jobs.blacksmith.xp-per-craft", 5) * (1 + tier));
+    }
+
+    @EventHandler public void onShoot(EntityShootBowEvent e) {
+        int t = tierOf(e.getBow());
+        if (t > 0) e.getProjectile().getPersistentDataContainer().set(nk("tier"), PersistentDataType.INTEGER, t);
+    }
+
+    private void openJobs(Player p) {
+        JobMenu m = new JobMenu();
+        m.inv = Bukkit.createInventory(m, 27, text("Jobs", NamedTextColor.GOLD));
+        Stats st = stat(p.getUniqueId());
+        boolean fishing = getConfig().getBoolean("fishing.enabled", true);
+        int bl = jobLevel(st.smithXp);
+        m.inv.setItem(fishing ? 11 : 13, icon(Material.ANVIL, text("Blacksmith  Lv " + bl, NamedTextColor.GOLD),
+                text("XP: " + st.smithXp + " / " + 25 * (bl + 1) * (bl + 1), NamedTextColor.GRAY),
+                text("Crafting a weapon: " + String.format("%.1f", forgeChance(bl)) + "% chance of a higher tier", NamedTextColor.YELLOW),
+                text("Fine, Superior, Masterwork, Legendary", NamedTextColor.DARK_GRAY)));
+        if (fishing) {
+            int al = jobLevel(st.anglerXp);
+            m.inv.setItem(15, icon(Material.FISHING_ROD, text("Angler  Lv " + al, NamedTextColor.AQUA),
+                    text("XP: " + st.anglerXp + " / " + 25 * (al + 1) * (al + 1), NamedTextColor.GRAY),
+                    text("Fish size bonus: +" + String.format("%.1f", 1.2 * al) + "%", NamedTextColor.YELLOW),
+                    text("Reeling zone: " + Math.min(5, 3 + al / Math.max(1, getConfig().getInt("fishing.zone-bonus-levels", 15))) + " slots", NamedTextColor.YELLOW)));
+        }
+        p.openInventory(m.inv);
+    }
+
+    @EventHandler public void onJobClick(InventoryClickEvent e) {
+        if (e.getView().getTopInventory().getHolder() instanceof JobMenu) e.setCancelled(true);
+    }
+
+    // ---------- boss loot, bad-luck protection and Advanced Enchantments ----------
+    private void enchant(ItemStack item, String name, int level) {
+        var en = RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT).get(NamespacedKey.minecraft(name));
+        if (en != null) item.addUnsafeEnchantment(en, level);
+    }
+
+    private ItemStack applyAE(ItemStack item, String enchant, int level) {
+        if (!Bukkit.getPluginManager().isPluginEnabled("AdvancedEnchantments")) return item;
+        try {
+            Class<?> api = Class.forName("net.advancedplugins.ae.api.AEAPI");
+            Object r = api.getMethod("applyEnchant", String.class, int.class, ItemStack.class).invoke(null, enchant, level, item);
+            return r instanceof ItemStack out ? out : item;
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            if (!warnedApply) { warnedApply = true; getLogger().warning("Could not apply the Advanced Enchantments enchant '" + enchant + "': " + ex); }
+            return item;
+        }
+    }
+
+    private void bossLoot(Entity boss) {
+        String type = boss.getPersistentDataContainer().get(nk("bosstype"), PersistentDataType.STRING);
+        List<String> mats = type == null ? List.of() : getConfig().getStringList("boss-loot.items." + type);
+        if (mats.isEmpty()) return;
+        var random = ThreadLocalRandom.current();
+        List<Integer> weights = getConfig().getIntegerList("boss-loot.tier-weights");
+        int total = weights.stream().mapToInt(Integer::intValue).sum();
+        for (Player p : boss.getWorld().getNearbyPlayers(boss.getLocation(), 40)) {
+            Stats st = stat(p.getUniqueId());
+            st.name = p.getName();
+            st.pity++;
+            int tier = 0, roll = random.nextInt(Math.max(1, total));
+            for (int i = 0; i < weights.size(); i++) { roll -= weights.get(i); if (roll < 0) { tier = i; break; } }
+            int pityKills = getConfig().getInt("boss-loot.pity-kills", 5);
+            if (pityKills > 0 && st.pity >= pityKills && tier < 3) tier = 3;
+            if (tier >= 3) st.pity = 0;
+            statsDirty = true;
+            Material m = Material.valueOf(mats.get(random.nextInt(mats.size())));
+            ItemStack item = new ItemStack(m);
+            String n = m.name();
+            String main = n.endsWith("_SWORD") || n.endsWith("_AXE") ? "sharpness" : n.equals("BOW") ? "power" : n.equals("TRIDENT") ? "impaling"
+                    : n.equals("MACE") ? "density" : n.equals("CROSSBOW") ? "quick_charge" : null;
+            if (main != null) enchant(item, main, 1 + tier);
+            if (tier >= 1) enchant(item, "unbreaking", Math.min(3, tier));
+            if (tier >= 3) enchant(item, "mending", 1);
+            String owner = getConfig().getString("boss-loot.names." + type, "Boss");
+            item = applyTier(item, tier, Component.text(owner + " ").append(Component.translatable(m.translationKey())));
+            for (String spec : getConfig().getStringList("boss-loot.ae-enchants." + type)) {
+                String[] a = spec.split(":");
+                if (a.length < 3 || random.nextInt(100) >= Integer.parseInt(a[2].trim())) continue;
+                String[] lv = a[1].split("-");
+                int min = Integer.parseInt(lv[0].trim()), max = Integer.parseInt(lv[lv.length - 1].trim());
+                item = applyAE(item, a[0].trim(), min >= max ? min : random.nextInt(min, max + 1));
+            }
+            give(p.getUniqueId(), item.clone());
+            p.sendMessage(text("Boss loot: ", NamedTextColor.GOLD).append(item.effectiveName()));
+            p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 0.9f);
+        }
+    }
+
+    private List<String[]> cats() {
+        List<String[]> l = new ArrayList<>(Arrays.asList(CATS));
+        if (getConfig().getBoolean("fishing.enabled", true)) {
+            l.add(new String[]{"fish", "Biggest Fish", "TROPICAL_FISH"});
+            l.add(new String[]{"caught", "Fish Caught", "FISHING_ROD"});
+            l.add(new String[]{"wins", "Tournament Wins", "NAUTILUS_SHELL"});
+        }
+        return l;
+    }
+
+    private static String fmt(String cat, double v) { return cat.equals("fish") ? String.format("%.1f cm", v) : String.valueOf(Math.round(v)); }
+
+    // ---------- fishing minigame ----------
+    @EventHandler public void onFish(PlayerFishEvent e) {
+        if (!getConfig().getBoolean("fishing.enabled", true) || e.getState() != PlayerFishEvent.State.CAUGHT_FISH) return;
+        if (!(e.getCaught() instanceof Item it)) return;
+        Player p = e.getPlayer();
+        if (p.getOpenInventory().getTopInventory().getHolder() instanceof FishGame) return;
+        ItemStack base = it.getItemStack().clone();
+        it.remove();
+        e.setExpToDrop(0);
+        getServer().getScheduler().runTask(this, () -> { if (p.isOnline()) startFishGame(p, base); });
+    }
+
+    private void startFishGame(Player p, ItemStack base) {
+        FishGame g = new FishGame();
+        g.p = p;
+        g.catchItem = base;
+        g.rounds = Math.max(1, Math.min(5, getConfig().getInt("fishing.rounds", 3)));
+        g.period = Math.max(1, getConfig().getInt("fishing.speed-ticks", 3));
+        g.size = Math.min(5, 3 + jobLevel(stat(p.getUniqueId()).anglerXp) / Math.max(1, getConfig().getInt("fishing.zone-bonus-levels", 15)));
+        g.zone = ThreadLocalRandom.current().nextInt(0, 9 - g.size + 1);
+        g.inv = Bukkit.createInventory(g, 27, text("Reel it in!", NamedTextColor.AQUA));
+        drawFish(g);
+        p.openInventory(g.inv);
+        p.playSound(p.getLocation(), Sound.ENTITY_FISHING_BOBBER_SPLASH, 1f, 1f);
+        g.task = getServer().getScheduler().runTaskTimer(this, () -> tickFish(g), g.period, g.period);
+    }
+
+    private void drawFish(FishGame g) {
+        Inventory inv = g.inv;
+        ItemStack pane = icon(Material.GRAY_STAINED_GLASS_PANE, Component.text(" "));
+        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+        for (int i = 0; i < g.rounds; i++) {
+            int r = g.results[i];
+            inv.setItem(2 + i, r == 0 ? icon(Material.WHITE_STAINED_GLASS_PANE, text(i == g.round ? "Now!" : "Round " + (i + 1), i == g.round ? NamedTextColor.YELLOW : NamedTextColor.GRAY))
+                    : r == 2 ? icon(Material.RED_STAINED_GLASS_PANE, text("Miss", NamedTextColor.RED))
+                    : icon(Material.LIME_STAINED_GLASS_PANE, text(r == 3 ? "Perfect!" : "Hit!", NamedTextColor.GREEN)));
+        }
+        for (int i = 0; i < 9; i++) {
+            boolean zone = i >= g.zone && i < g.zone + g.size;
+            inv.setItem(9 + i, i == g.pos ? icon(Material.FISHING_ROD, text("REEL!", zone ? NamedTextColor.GREEN : NamedTextColor.RED))
+                    : zone ? icon(Material.LIME_STAINED_GLASS_PANE, text("Target", NamedTextColor.GREEN))
+                    : icon(Material.LIGHT_BLUE_STAINED_GLASS_PANE, text("Water", NamedTextColor.AQUA)));
+        }
+        inv.setItem(22, icon(Material.COMPASS, text("Click the bar when the rod is over the green zone!", NamedTextColor.YELLOW)));
+    }
+
+    private void tickFish(FishGame g) {
+        if (g.over) return;
+        g.ticks += g.period;
+        if (g.ticks > getConfig().getInt("fishing.timeout-seconds", 20) * 20) {
+            for (int i = g.round; i < g.rounds; i++) g.results[i] = 2;
+            finishFish(g);
+            return;
+        }
+        int step = 1 + (g.round == g.rounds - 1 && g.rounds > 1 ? 1 : 0);
+        g.pos += g.dir * step;
+        if (g.pos > 8) { g.pos = 16 - g.pos; g.dir = -1; }
+        else if (g.pos < 0) { g.pos = -g.pos; g.dir = 1; }
+        drawFish(g);
+    }
+
+    @EventHandler public void onFishClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof FishGame g)) return;
+        e.setCancelled(true);
+        if (g.over || e.getRawSlot() < 9 || e.getRawSlot() > 17) return;
+        boolean hit = g.pos >= g.zone && g.pos < g.zone + g.size;
+        boolean perfect = hit && g.pos == g.zone + g.size / 2;
+        g.results[g.round] = hit ? (perfect ? 3 : 1) : 2;
+        if (hit) { g.hits++; if (perfect) g.perfects++; }
+        g.p.playSound(g.p.getLocation(), hit ? Sound.ENTITY_EXPERIENCE_ORB_PICKUP : Sound.ENTITY_VILLAGER_NO, 1f, perfect ? 1.6f : 1f);
+        g.round++;
+        if (g.round >= g.rounds) { drawFish(g); finishFish(g); return; }
+        g.zone = ThreadLocalRandom.current().nextInt(0, 9 - g.size + 1);
+        g.pos = 0;
+        g.dir = 1;
+        drawFish(g);
+    }
+
+    @EventHandler public void onFishClose(InventoryCloseEvent e) {
+        if (!(e.getInventory().getHolder() instanceof FishGame g) || g.over) return;
+        g.over = true;
+        if (g.task != null) g.task.cancel();
+        g.p.sendMessage(text("You let go of the line. The fish got away!", NamedTextColor.GRAY));
+    }
+
+    private void finishFish(FishGame g) {
+        g.over = true;
+        if (g.task != null) g.task.cancel();
+        getServer().getScheduler().runTaskLater(this, () -> g.p.closeInventory(), 15L);
+        completeCatch(g);
+    }
+
+    private static double[] fishRange(Material m) {
+        return switch (m) {
+            case COD -> new double[]{25, 90};
+            case SALMON -> new double[]{40, 120};
+            case TROPICAL_FISH -> new double[]{5, 25};
+            case PUFFERFISH -> new double[]{15, 45};
+            default -> null;
+        };
+    }
+
+    private void completeCatch(FishGame g) {
+        Player p = g.p;
+        Stats st = stat(p.getUniqueId());
+        st.name = p.getName();
+        int lvl = jobLevel(st.anglerXp);
+        var random = ThreadLocalRandom.current();
+        if (g.hits == 0) {
+            p.sendMessage(text("The fish got away!", NamedTextColor.GRAY));
+            gainXp(p, st, "angler", 1);
+            return;
+        }
+        ItemStack item = g.catchItem;
+        double[] range = fishRange(item.getType());
+        if (range == null) {
+            give(p.getUniqueId(), item);
+            p.sendMessage(text("You reeled in ", NamedTextColor.AQUA).append(item.effectiveName()).append(text("!", NamedTextColor.AQUA)));
+        } else {
+            String quality = g.hits >= 3 ? "Prized" : g.hits == 2 ? "Fine" : "Common";
+            NamedTextColor color = g.hits >= 3 ? NamedTextColor.AQUA : g.hits == 2 ? NamedTextColor.GREEN : NamedTextColor.WHITE;
+            double mult = 0.7 + 0.15 * g.hits + 0.05 * g.perfects + 0.012 * lvl;
+            boolean legendary = g.hits >= 3 && random.nextDouble(100) < 2 + 0.2 * lvl;
+            if (legendary) { mult *= 1.4; quality = "Legendary"; color = NamedTextColor.GOLD; }
+            double len = Math.round((range[0] + random.nextDouble() * (range[1] - range[0])) * mult * 10) / 10.0;
+            String fish = item.getType().name().toLowerCase().replace('_', ' ');
+            ItemMeta meta = item.getItemMeta();
+            meta.itemName(text(quality + " " + fish + " (" + len + " cm)", color));
+            meta.lore(List.of(text("Length: " + len + " cm", NamedTextColor.GRAY), text("Caught by " + p.getName(), NamedTextColor.DARK_GRAY)));
+            meta.getPersistentDataContainer().set(nk("fishlen"), PersistentDataType.DOUBLE, len);
+            if (legendary) meta.setEnchantmentGlintOverride(true);
+            item.setItemMeta(meta);
+            give(p.getUniqueId(), item);
+            st.fishCaught++;
+            if (len > st.biggestFish) st.biggestFish = len;
+            p.sendMessage(text("You caught a " + quality + " " + fish + "! " + len + " cm", color));
+            submitTournament(p, len);
+        }
+        gainXp(p, st, "angler", 10 * g.hits + 3 * g.perfects);
+        statsDirty = true;
+    }
+
+    // ---------- fishing tournament ----------
+    private List<Map.Entry<UUID, Double>> tourRanking() {
+        return tourScores.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
+    }
+
+    private void submitTournament(Player p, double len) {
+        if (tourEnd <= 0 || len <= tourScores.getOrDefault(p.getUniqueId(), 0.0)) return;
+        tourScores.put(p.getUniqueId(), len);
+        p.sendMessage(text("Tournament entry: " + len + " cm", NamedTextColor.AQUA));
+        if (tourRanking().get(0).getKey().equals(p.getUniqueId()))
+            Bukkit.broadcast(text(p.getName() + " takes the tournament lead with " + len + " cm!", NamedTextColor.AQUA));
+    }
+
+    private void tickTournament() {
+        boolean on = getConfig().getBoolean("fishing.enabled", true) && getConfig().getBoolean("fishing.tournament.enabled", true);
+        long now = System.currentTimeMillis();
+        if (tourEnd > 0) {
+            if (!on) stopTournament();
+            else if (now >= tourEnd) endTournament();
+            else updateTourBar(now);
+            return;
+        }
+        if (!on) return;
+        LocalDateTime t = LocalDateTime.now(zone());
+        int key = t.getHour() * 60 + t.getMinute();
+        if (key == lastTourKey) return;
+        lastTourKey = key;
+        int every = Math.max(10, getConfig().getInt("fishing.tournament.interval-minutes", 60));
+        if (key % every == 0) startTournament();
+        else if ((key + 5) % every == 0) Bukkit.broadcast(text("A fishing tournament starts in 5 minutes! Grab your rod.", NamedTextColor.AQUA));
+    }
+
+    private void startTournament() {
+        tourScores.clear();
+        tourStart = System.currentTimeMillis();
+        int minutes = getConfig().getInt("fishing.tournament.minutes", 15);
+        tourEnd = tourStart + minutes * 60000L;
+        tourBar = net.kyori.adventure.bossbar.BossBar.bossBar(text("Fishing Tournament", NamedTextColor.AQUA), 1f,
+                net.kyori.adventure.bossbar.BossBar.Color.BLUE, net.kyori.adventure.bossbar.BossBar.Overlay.PROGRESS);
+        Bukkit.broadcast(text("FISHING TOURNAMENT! Catch the biggest fish in the next " + minutes + " minutes.", NamedTextColor.AQUA));
+        for (Player p : Bukkit.getOnlinePlayers()) p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 0.6f);
+    }
+
+    private void updateTourBar(long now) {
+        long left = Math.max(0, tourEnd - now);
+        tourBar.progress((float) (left / (double) (tourEnd - tourStart)));
+        var rank = tourRanking();
+        String leader = rank.isEmpty() ? "no catches yet" : name(rank.get(0).getKey()) + " " + String.format("%.1f", rank.get(0).getValue()) + " cm";
+        tourBar.name(text("Fishing Tournament  " + (left / 60000) + ":" + String.format("%02d", left / 1000 % 60) + "  |  " + leader, NamedTextColor.AQUA));
+        for (Player p : Bukkit.getOnlinePlayers()) p.showBossBar(tourBar);
+    }
+
+    private void stopTournament() {
+        if (tourBar != null) for (Player p : Bukkit.getOnlinePlayers()) p.hideBossBar(tourBar);
+        tourEnd = 0;
+        tourScores.clear();
+    }
+
+    private void endTournament() {
+        var rank = tourRanking();
+        if (tourBar != null) for (Player p : Bukkit.getOnlinePlayers()) p.hideBossBar(tourBar);
+        tourEnd = 0;
+        if (rank.isEmpty()) { Bukkit.broadcast(text("The fishing tournament ended with no catches.", NamedTextColor.AQUA)); return; }
+        Bukkit.broadcast(text("=== Fishing Tournament Results ===", NamedTextColor.GOLD));
+        List<Integer> rewards = getConfig().getIntegerList("fishing.tournament.rewards");
+        for (int i = 0; i < Math.min(3, rank.size()); i++) {
+            var en = rank.get(i);
+            Bukkit.broadcast(text("#" + (i + 1) + " " + name(en.getKey()) + " - " + String.format("%.1f", en.getValue()) + " cm", NamedTextColor.YELLOW));
+            int amount = i < rewards.size() ? rewards.get(i) : 0;
+            if (amount > 0) give(en.getKey(), fragmentItem("end", amount));
+            if (i == 0) {
+                Stats st = stat(en.getKey());
+                st.name = name(en.getKey());
+                st.tournamentWins++;
+                if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("fishing.tournament.winner-dragon-fragment-chance", 25))
+                    give(en.getKey(), fragmentItem("dragon", 1));
+            }
+        }
+        statsDirty = true;
+    }
+
+    private void showTournament(CommandSender s) {
+        if (!getConfig().getBoolean("fishing.enabled", true) || !getConfig().getBoolean("fishing.tournament.enabled", true)) {
+            s.sendMessage(text("Fishing tournaments are turned off.", NamedTextColor.GRAY));
+            return;
+        }
+        if (tourEnd > 0) {
+            long left = Math.max(0, tourEnd - System.currentTimeMillis());
+            s.sendMessage(text("Tournament running: " + (left / 60000) + ":" + String.format("%02d", left / 1000 % 60) + " left", NamedTextColor.AQUA));
+            var rank = tourRanking();
+            for (int i = 0; i < Math.min(5, rank.size()); i++)
+                s.sendMessage(text("#" + (i + 1) + " " + name(rank.get(i).getKey()) + " - " + String.format("%.1f", rank.get(i).getValue()) + " cm", NamedTextColor.YELLOW));
+            if (rank.isEmpty()) s.sendMessage(text("No catches yet. Be the first!", NamedTextColor.GRAY));
+        } else {
+            int every = Math.max(10, getConfig().getInt("fishing.tournament.interval-minutes", 60));
+            LocalDateTime t = LocalDateTime.now(zone());
+            int wait = (every - (t.getHour() * 60 + t.getMinute()) % every) % every;
+            s.sendMessage(text("The next fishing tournament starts in " + (wait == 0 ? every : wait) + " minute(s).", NamedTextColor.AQUA));
+        }
     }
 
     // ---------- fragments ----------
@@ -1398,6 +1984,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             en.mobs.removeIf(m -> !m.isValid());
             var near = en.totem.getWorld().getNearbyPlayers(en.totem, 40).stream().filter(p -> !p.isDead()).toList();
             updateBar(en, near);
+            if (en.boss && en.bossMob != null && en.bossMob.isValid()) bossMechanic(en);
             if (near.isEmpty() || System.currentTimeMillis() - en.started > getConfig().getInt("totem.timeout-seconds") * 1000L) {
                 en.mobs.forEach(Entity::remove);
                 hideBar(en);
@@ -1441,6 +2028,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             mob.customName(text(boss ? "Ruin Guardian" : "Cursed " + mob.getType().name().toLowerCase().replace('_', ' '),
                     boss ? NamedTextColor.GOLD : NamedTextColor.RED));
             mob.setRemoveWhenFarAway(false);
+            if (getConfig().getBoolean("totem.glow", true)) mob.setGlowing(true);
             mob.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0));
             mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemmob"), PersistentDataType.BOOLEAN, true);
             if (boss) mob.getPersistentDataContainer().set(new NamespacedKey(this, "totemboss"), PersistentDataType.BOOLEAN, true);
@@ -1454,6 +2042,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (!pdc.has(new NamespacedKey(this, "totemmob"))) return;
         if (pdc.has(new NamespacedKey(this, "structureboss"))) {
             e.getDrops().add(fragmentItem("end", getConfig().getInt("boss-totem.fragments")));
+            bossLoot(e.getEntity());
             if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("boss-totem.dragon-fragment-chance"))
                 e.getDrops().add(fragmentItem("dragon", 1));
             return;
@@ -1701,13 +2290,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof FishGame) e.setCancelled(true);
     }
 
     private void tick() {
         tickTotems();
         tickHolograms();
         tickWardens();
+        tickTournament();
         tickStats();
         checkSchedule();
         if (timeLeft <= 0) return;
@@ -1843,6 +2433,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Shows your power level, calculated from your damage, armor, health and enchantments, including Advanced Enchantments. Totem bosses scale to the power of the players nearby.", "/power", false);
         h("leaderboard", "/leaderboard [category]", "Open the leaderboard",
                 "Opens the rankings. Categories: power, dragon, damage, totems, bosses. Click the icons at the top to switch.", "/leaderboard dragon", false);
+        h("job", "/job", "Open your jobs",
+                "Shows your Blacksmith and Angler levels. Blacksmith: crafting a weapon can forge it into a higher tier. Angler: better fishing results and a bigger reeling zone.", "/job", false);
+        h("tournament", "/tournament", "Fishing tournament status",
+                "Shows the running fishing tournament and its top catches, or when the next one starts. The biggest fish wins fragments.", "/tournament", false);
         h("help", "/wyrmfall help [topic]", "Show this help",
                 "Lists commands, or explains one command in detail. Use the topic guide for an overview of the whole plugin.", "/wyrmfall help add", false);
         h("add", "/wyrmfall add <HH:mm>", "Add a daily dragon spawn time",
@@ -1863,6 +2457,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Builds a boss totem two blocks in front of you. Natural boss totems appear inside vanilla structures such as strongholds, pyramids and villages.", "/wyrmfall bosstotem", true);
         h("locate", "/wyrmfall locate", "List the nearest totems",
                 "Lists the 5 nearest totems in your world with their coordinates and whether they are boss totems or ruin totems.", "/wyrmfall locate", true);
+        h("tier", "/wyrmfall tier <0-4>", "Set the tier of your held weapon", "Sets the weapon tier of the item in your main hand for testing. 0 none, 4 Legendary.", "/wyrmfall tier 3", true);
+        h("tournamentctl", "/wyrmfall tournament <start|stop>", "Start or stop a fishing tournament", "Starts a tournament right now, or stops the running one without rewards.", "/wyrmfall tournament start", true);
         h("give", "/wyrmfall give <end|dragon> [amount]", "Give yourself fragments", "Gives you Fragments of the End or the Dragon for testing.", "/wyrmfall give dragon 3", true);
         h("reload", "/wyrmfall reload", "Reload config.yml", "Reloads config.yml. Loot tables are saved in loot.yml and fragloot.yml and are edited in game.", "/wyrmfall reload", true);
     }
@@ -1888,9 +2484,12 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Totems: cursed ruins appear in new terrain. Right-click the totem to fight waves of monsters, which drop Fragments of the End.",
                     "Fragments: /fragment opens the menu. Opening one costs XP levels and gives a reward.",
                     "Power level: /power shows yours. Totem monsters and bosses scale to the average power of the players nearby.",
-                    "Boss totems: found inside vanilla structures. They hold a single scaled boss with a boss bar and drop better fragments.",
+                    "Boss totems: found inside vanilla structures. They hold a single scaled boss with a boss bar and drop better fragments. The boss is random: Ruin Tyrant (ground slams), Storm Caller (lightning), Soul Reaper (drains and heals), Rampager (charges) or Hollow King (shield phases). Totem monsters glow so you can tell them from normal mobs.",
                     "Leaderboard: /leaderboard ranks power, dragon kills, dragon damage, totems and bosses.",
-                    "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown. Once awake it rolls random events like the dragon, and below 25% health it enrages with meteors and sonic pulses."))
+                    "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown. Once awake it rolls random events like the dragon, and below 25% health it enrages with meteors and sonic pulses.",
+                    "Jobs: /job shows your Blacksmith and Angler levels. Crafting weapons raises Blacksmith, and a higher level means a better chance to forge Fine, Superior, Masterwork or Legendary weapons that hit harder.",
+                    "Boss loot: totem bosses drop their own weapons with a tier and Advanced Enchantments. A bad-luck counter guarantees a Masterwork or better every few kills.",
+                    "Fishing: catching a fish starts a reeling minigame. Click when the rod is over the green zone. A tournament runs every hour and the biggest fish wins fragments."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -1908,7 +2507,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         List<String> options = new ArrayList<>();
         if (args.length == 1) {
             options.add("help");
-            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "locate", "give", "reload"));
+            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "locate", "give", "tier", "tournament", "reload"));
         } else if (args.length == 2 && args[0].equalsIgnoreCase("help")) {
             options.add("guide");
             HELP.forEach((k, v) -> { if (admin || !v.admin()) options.add(k); });
@@ -1920,6 +2519,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- commands ----------
     @Override public boolean onCommand(CommandSender s, Command c, String label, String[] args) {
+        if (c.getName().equals("job")) {
+            if (s instanceof Player p) openJobs(p);
+            return true;
+        }
+        if (c.getName().equals("tournament")) {
+            showTournament(s);
+            return true;
+        }
         if (c.getName().equals("power")) {
             if (s instanceof Player p) showPower(p);
             return true;
@@ -2011,6 +2618,18 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                                 + " (" + Math.round(totemDistance(p, k)) + " blocks away)");
                     }
                 }
+            }
+            case "tier" -> {
+                if (s instanceof Player p && args.length > 1) {
+                    int t = Math.max(0, Math.min(4, Integer.parseInt(args[1])));
+                    p.getInventory().setItemInMainHand(applyTier(p.getInventory().getItemInMainHand().clone(), t, null));
+                    s.sendMessage("Tier set to " + t + ".");
+                } else return false;
+            }
+            case "tournament" -> {
+                if (args.length > 1 && args[1].equalsIgnoreCase("start")) { if (tourEnd == 0) startTournament(); }
+                else if (args.length > 1 && args[1].equalsIgnoreCase("stop")) stopTournament();
+                else return false;
             }
             case "reload" -> { reloadConfig(); s.sendMessage("Config reloaded."); }
             default -> help(s, "");

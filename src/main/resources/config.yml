@@ -36,6 +36,7 @@ totem:
   chance-per-chunk: 0.002   # per newly generated chunk
   min-distance: 300
   waves: 3
+  glow: true                # totem monsters glow
   hologram: true            # floating text above totems
   mobs-base: 4
   health-multiplier: 2.0
@@ -84,6 +85,8 @@ scaling:
   extra-player-health: 0.5   # +50% boss health per extra player
 boss-totem:
   enabled: true
+  mechanic-damage: 6         # boss ability damage, scaled by power
+  shield-adds: 5             # Hollow King thralls per shield
   min-distance: 96
   include-existing: true     # also scan chunks generated before this plugin (needs players to load them)
   cooldown-seconds: 3600
@@ -129,3 +132,45 @@ warden:
   pulse-interval-seconds: 10    # sonic pulse when enraged
   pulse-damage: 4
   pulse-radius: 14
+jobs:
+  enabled: true               # Blacksmith job and weapon tiers
+  max-level: 50
+  blacksmith:
+    base-chance: 5            # % chance a crafted weapon gets a higher tier
+    per-level: 1.0            # + this much per Blacksmith level (each higher tier is half as likely)
+    xp-per-craft: 5
+tiers:
+  damage-per-tier: 0.08       # +8% damage per tier
+boss-loot:
+  pity-kills: 5               # guaranteed Masterwork or better after this many boss kills without one (0 = off)
+  tier-weights: [50, 30, 14, 5, 1]   # odds for no tier, Fine, Superior, Masterwork, Legendary
+  names:
+    tyrant: "Tyrant's"
+    caller: "Stormcaller's"
+    reaper: "Reaper's"
+    rampager: "Rampager's"
+    king: "Hollow King's"
+  items:
+    tyrant: [NETHERITE_AXE, DIAMOND_AXE, IRON_AXE]
+    caller: [TRIDENT, DIAMOND_SWORD, BOW]
+    reaper: [NETHERITE_SWORD, DIAMOND_SWORD]
+    rampager: [MACE, CROSSBOW, DIAMOND_AXE]
+    king: [NETHERITE_SWORD, DIAMOND_SWORD, BOW]
+  ae-enchants:                # name:minLevel-maxLevel:chance%  (needs AdvancedEnchantments)
+    tyrant: ["wyrmrage:1-3:60"]
+    caller: ["wyrmrage:1-3:60"]
+    reaper: ["wyrmrage:1-3:60"]
+    rampager: ["wyrmrage:1-3:60"]
+    king: ["wyrmrage:1-3:60"]
+fishing:
+  enabled: true               # turns off the minigame, Angler job, tournaments and fish leaderboards
+  rounds: 3
+  speed-ticks: 3              # lower is faster
+  timeout-seconds: 20
+  zone-bonus-levels: 15       # +1 slot of green zone per this many Angler levels
+  tournament:
+    enabled: true
+    interval-minutes: 60      # hourly
+    minutes: 15
+    rewards: [5, 3, 1]        # Fragments of the End for 1st, 2nd, 3rd
+    winner-dragon-fragment-chance: 25

@@ -12,6 +12,11 @@ commands:
     description: Open your fragments
   dloot:
     description: Reopen the dragon loot window
+  job:
+    description: Open your jobs
+    aliases: [jobs]
+  tournament:
+    description: Fishing tournament status
   power:
     description: Show your power level
   leaderboard:

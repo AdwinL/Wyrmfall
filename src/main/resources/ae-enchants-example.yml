@@ -1,0 +1,37 @@
+# Wyrmfall custom enchantment for AdvancedEnchantments
+# 1. Copy the "wyrmrage" block below into plugins/AdvancedEnchantments/enchantments.yml
+# 2. Run /ae reload
+# Wyrmfall boss weapons can roll this enchant (see boss-loot.ae-enchants in Wyrmfall's config.yml).
+# The format follows the AdvancedEnchantments docs (ae.advancedplugins.net, "Creating Enchantments").
+# If your AE version expects newer potion names, replace INCREASE_DAMAGE with STRENGTH.
+
+wyrmrage:
+  display: '%group-color%Wyrmrage'
+  description: |-
+    Chance to fly into a dragon-like
+    rage: strength and speed.
+  applies-to: Swords, Axes
+  type: ATTACK;ATTACK_MOB
+  group: UNIQUE
+  applies:
+    - ALL_SWORD
+    - ALL_AXE
+  levels:
+    '1':
+      chance: 6
+      cooldown: 10
+      effects:
+        - POTION:INCREASE_DAMAGE:0:80 @Attacker
+        - POTION:SPEED:0:80 @Attacker
+    '2':
+      chance: 9
+      cooldown: 9
+      effects:
+        - POTION:INCREASE_DAMAGE:1:80 @Attacker
+        - POTION:SPEED:0:80 @Attacker
+    '3':
+      chance: 12
+      cooldown: 8
+      effects:
+        - POTION:INCREASE_DAMAGE:1:100 @Attacker
+        - POTION:SPEED:1:100 @Attacker
