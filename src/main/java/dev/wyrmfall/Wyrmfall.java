@@ -1527,7 +1527,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- fish species ----------
     record Fish(String id, String name, Material base, int rarity, double min, double max, String habitat, String time) {}
-    private static final String[] RARITIES = {"Common", "Uncommon", "Rare", "Epic", "Legendary"};
+    private static final String[] FISH_RARITIES = {"Common", "Uncommon", "Rare", "Epic", "Legendary"};
     private static final NamedTextColor[] RARITY_COLORS = {NamedTextColor.WHITE, NamedTextColor.GREEN, NamedTextColor.BLUE, NamedTextColor.DARK_PURPLE, NamedTextColor.GOLD};
     private static final Map<String, String> HABITAT_NAMES = Map.ofEntries(
             Map.entry("ANY", "Anywhere"), Map.entry("FRESH", "Freshwater"), Map.entry("LAKE", "Lakes"), Map.entry("RIVER", "Rivers"),
@@ -1704,7 +1704,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         ItemStack item = new ItemStack(f.base());
         ItemMeta meta = item.getItemMeta();
         meta.itemName(text((size.isEmpty() ? "" : size + " ") + f.name() + " (" + len + " cm)", c));
-        meta.lore(List.of(text(RARITIES[f.rarity()] + " fish", c), text("Length: " + len + " cm", NamedTextColor.GRAY),
+        meta.lore(List.of(text(FISH_RARITIES[f.rarity()] + " fish", c), text("Length: " + len + " cm", NamedTextColor.GRAY),
                 text("Habitat: " + HABITAT_NAMES.getOrDefault(f.habitat(), f.habitat()), NamedTextColor.DARK_GRAY),
                 text("Caught by " + who, NamedTextColor.DARK_GRAY)));
         meta.getPersistentDataContainer().set(nk("fishlen"), PersistentDataType.DOUBLE, len);
@@ -1743,7 +1743,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             if (len > rec[1]) rec[1] = len;
             st.fishCaught++;
             if (len > st.biggestFish) st.biggestFish = len;
-            p.sendMessage(text("You caught a " + (size.isEmpty() ? "" : size + " ") + f.name() + "! " + len + " cm  [" + RARITIES[f.rarity()] + "]", RARITY_COLORS[f.rarity()]));
+            p.sendMessage(text("You caught a " + (size.isEmpty() ? "" : size + " ") + f.name() + "! " + len + " cm  [" + FISH_RARITIES[f.rarity()] + "]", RARITY_COLORS[f.rarity()]));
             if (isNew) discovered(p, st, f);
             bonusXp = 3 * f.rarity();
             submitTournament(p, f, len, 1 + 0.03 * g.rod.getOrDefault("anglersgrace", 0) * rodStrength());
@@ -1755,7 +1755,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     // ---------- bestiary ----------
     private void discovered(Player p, Stats st, Fish f) {
         NamedTextColor c = RARITY_COLORS[f.rarity()];
-        p.showTitle(Title.title(text("NEW SPECIES!", c), text(f.name() + "  -  " + RARITIES[f.rarity()], NamedTextColor.GRAY)));
+        p.showTitle(Title.title(text("NEW SPECIES!", c), text(f.name() + "  -  " + FISH_RARITIES[f.rarity()], NamedTextColor.GRAY)));
         p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
         p.sendMessage(text("Bestiary: " + st.dex.size() + " / " + FISH.size() + " species discovered.", NamedTextColor.GOLD));
         if (f.rarity() == 4) Bukkit.broadcast(text(p.getName() + " discovered the legendary " + f.name() + "!", NamedTextColor.GOLD));
@@ -1806,7 +1806,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                         text("Not discovered yet", NamedTextColor.DARK_GRAY)));
             else
                 d.inv.setItem(i, icon(f.base(), text("#" + (idx + 1) + "  " + f.name(), RARITY_COLORS[f.rarity()]),
-                        text(RARITIES[f.rarity()], RARITY_COLORS[f.rarity()]),
+                        text(FISH_RARITIES[f.rarity()], RARITY_COLORS[f.rarity()]),
                         text("Habitat: " + HABITAT_NAMES.getOrDefault(f.habitat(), f.habitat()), NamedTextColor.GRAY),
                         text("Active: " + TIME_NAMES.getOrDefault(f.time(), f.time()), NamedTextColor.GRAY),
                         text("Caught: " + (int) rec[0], NamedTextColor.YELLOW),
