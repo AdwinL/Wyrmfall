@@ -16,6 +16,7 @@ import org.bukkit.event.*;
 import org.bukkit.event.entity.*;
 import org.bukkit.event.inventory.*;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.*;
 import org.bukkit.persistence.PersistentDataType;
@@ -74,12 +75,15 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         Inventory inv;
         public Inventory getInventory() { return inv; }
     }
-    static final class FishGame implements InventoryHolder {
-        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over; Location spot; Map<String, Integer> rod = Map.of();
-        int rounds, period, ticks, round, pos, dir = 1, zone, size, hits, perfects;
+    static final class FishGame {
+        Player p; ItemStack catchItem; BukkitTask task; boolean over; Location spot; Map<String, Integer> rod = Map.of();
+        int rounds, age, round, hits, perfects, zoneStart, zoneLen, pauseUntil, lastClick = -100, timeout;
+        double pos, dir = 1, speed;
         int[] results = new int[5];
-        public Inventory getInventory() { return inv; }
+        String flash = ""; NamedTextColor flashColor = NamedTextColor.WHITE;
     }
+    private final Map<UUID, FishGame> fishGames = new HashMap<>();
+    private static final int BAR = 27;
     private long tourStart, tourEnd;
     private int lastTourKey = -1;
     private final Map<UUID, Double> tourScores = new HashMap<>();
@@ -1317,7 +1321,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (result == null || !isWeapon(result.getType())) return;
         Stats st = stat(p.getUniqueId());
         st.name = p.getName();
-        int tier = e.isShiftClick() ? 0 : rollTier(jobLevel(st.smithXp));
+        if (e.isShiftClick()) { shiftCraft(e, p, st, result); return; }
+        int tier = rollTier(jobLevel(st.smithXp));
         if (tier > 0) {
             ItemStack forged = applyTier(result.clone(), tier, null);
             e.setCurrentItem(forged);
@@ -1325,6 +1330,43 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_USE, 1f, 1.4f);
         }
         gainXp(p, st, "smith", getConfig().getInt("jobs.blacksmith.xp-per-craft", 5) * (1 + tier));
+    }
+
+    // Shift-click fires one craft event for the whole stack, so craft each weapon here and roll a tier for every one
+    private void shiftCraft(CraftItemEvent e, Player p, Stats st, ItemStack result) {
+        e.setCancelled(true);
+        CraftingInventory inv = e.getInventory();
+        ItemStack[] matrix = inv.getMatrix();
+        boolean[] used = new boolean[matrix.length];
+        for (int i = 0; i < matrix.length; i++) used[i] = matrix[i] != null && !matrix[i].getType().isAir();
+        List<Component> forged = new ArrayList<>();
+        int crafted = 0;
+        while (crafted < 64 && p.getInventory().firstEmpty() != -1) {
+            boolean ready = true;
+            for (int i = 0; i < matrix.length; i++) if (used[i] && (matrix[i] == null || matrix[i].getType().isAir())) ready = false;
+            if (!ready) break;
+            for (int i = 0; i < matrix.length; i++) {
+                if (!used[i]) continue;
+                if (matrix[i].getAmount() <= 1) matrix[i] = null;
+                else matrix[i].setAmount(matrix[i].getAmount() - 1);
+            }
+            int tier = rollTier(jobLevel(st.smithXp));
+            ItemStack item = result.clone();
+            item.setAmount(1);
+            if (tier > 0) { item = applyTier(item, tier, null); forged.add(item.effectiveName()); }
+            p.getInventory().addItem(item);
+            gainXp(p, st, "smith", getConfig().getInt("jobs.blacksmith.xp-per-craft", 5) * (1 + tier));
+            crafted++;
+        }
+        inv.setMatrix(matrix);
+        p.updateInventory();
+        if (crafted == 0) { p.sendMessage(text("There is no room in your inventory.", NamedTextColor.RED)); return; }
+        if (!forged.isEmpty()) {
+            Component msg = text("Your skill as a blacksmith forged: ", NamedTextColor.YELLOW);
+            for (int i = 0; i < forged.size(); i++) msg = msg.append(forged.get(i)).append(text(i < forged.size() - 1 ? ", " : "", NamedTextColor.YELLOW));
+            p.sendMessage(msg);
+            p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_USE, 1f, 1.4f);
+        }
     }
 
     @EventHandler public void onShoot(EntityShootBowEvent e) {
@@ -1432,7 +1474,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (!getConfig().getBoolean("fishing.enabled", true) || e.getState() != PlayerFishEvent.State.CAUGHT_FISH) return;
         if (!(e.getCaught() instanceof Item it)) return;
         Player p = e.getPlayer();
-        if (p.getOpenInventory().getTopInventory().getHolder() instanceof FishGame) return;
+        if (fishGames.containsKey(p.getUniqueId())) return;
         ItemStack base = it.getItemStack().clone();
         Location spot = e.getHook().getLocation().clone();
         ItemStack rodItem = p.getInventory().getItemInMainHand().getType() == Material.FISHING_ROD ? p.getInventory().getItemInMainHand() : p.getInventory().getItemInOffHand();
@@ -1449,79 +1491,105 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         g.rod = rod;
         g.catchItem = base;
         g.rounds = Math.max(1, Math.min(5, getConfig().getInt("fishing.rounds", 3)));
-        g.period = Math.max(1, getConfig().getInt("fishing.speed-ticks", 3));
-        g.size = Math.min(5, 3 + jobLevel(stat(p.getUniqueId()).anglerXp) / Math.max(1, getConfig().getInt("fishing.zone-bonus-levels", 15)));
-        g.size = Math.min(6, g.size + (int) Math.round(((rod.getOrDefault("steadyhand", 0) + 1) / 2) * rodStrength()));
-        g.zone = ThreadLocalRandom.current().nextInt(0, 9 - g.size + 1);
-        g.inv = Bukkit.createInventory(g, 27, text("Reel it in!", NamedTextColor.AQUA));
-        drawFish(g);
-        p.openInventory(g.inv);
+        g.speed = 3.0 / Math.max(1, getConfig().getInt("fishing.speed-ticks", 3)); // bar slots per tick
+        int size = Math.min(5, 3 + jobLevel(stat(p.getUniqueId()).anglerXp) / Math.max(1, getConfig().getInt("fishing.zone-bonus-levels", 15)));
+        size = Math.min(6, size + (int) Math.round(((rod.getOrDefault("steadyhand", 0) + 1) / 2) * rodStrength()));
+        g.zoneLen = size * 3;
+        g.timeout = getConfig().getInt("fishing.timeout-seconds", 20) * 20;
+        newZone(g);
+        fishGames.put(p.getUniqueId(), g);
         p.playSound(p.getLocation(), Sound.ENTITY_FISHING_BOBBER_SPLASH, 1f, 1f);
-        g.task = getServer().getScheduler().runTaskTimer(this, () -> tickFish(g), g.period, g.period);
+        p.sendMessage(text("A fish is on the line! Right-click when the marker is over the green zone.", NamedTextColor.AQUA));
+        g.task = getServer().getScheduler().runTaskTimer(this, () -> tickFish(g), 1L, 1L);
     }
 
-    private void drawFish(FishGame g) {
-        Inventory inv = g.inv;
-        ItemStack pane = icon(Material.GRAY_STAINED_GLASS_PANE, Component.text(" "));
-        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+    private void newZone(FishGame g) {
+        g.zoneStart = ThreadLocalRandom.current().nextInt(0, BAR - g.zoneLen + 1);
+        g.pos = 0;
+        g.dir = 1;
+    }
+
+    private Component fishBar(FishGame g) {
+        Component c = text("REEL ", NamedTextColor.AQUA).decoration(TextDecoration.BOLD, true);
         for (int i = 0; i < g.rounds; i++) {
             int r = g.results[i];
-            inv.setItem(2 + i, r == 0 ? icon(Material.WHITE_STAINED_GLASS_PANE, text(i == g.round ? "Now!" : "Round " + (i + 1), i == g.round ? NamedTextColor.YELLOW : NamedTextColor.GRAY))
-                    : r == 2 ? icon(Material.RED_STAINED_GLASS_PANE, text("Miss", NamedTextColor.RED))
-                    : icon(Material.LIME_STAINED_GLASS_PANE, text(r == 3 ? "Perfect!" : "Hit!", NamedTextColor.GREEN)));
+            c = c.append(r == 0 ? text(i == g.round ? "◆ " : "◇ ", i == g.round ? NamedTextColor.YELLOW : NamedTextColor.DARK_GRAY)
+                    : r == 2 ? text("✖ ", NamedTextColor.RED) : text("✔ ", r == 3 ? NamedTextColor.GOLD : NamedTextColor.GREEN));
         }
-        for (int i = 0; i < 9; i++) {
-            boolean zone = i >= g.zone && i < g.zone + g.size;
-            inv.setItem(9 + i, i == g.pos ? icon(Material.FISHING_ROD, text("REEL!", zone ? NamedTextColor.GREEN : NamedTextColor.RED))
-                    : zone ? icon(Material.LIME_STAINED_GLASS_PANE, text("Target", NamedTextColor.GREEN))
-                    : icon(Material.LIGHT_BLUE_STAINED_GLASS_PANE, text("Water", NamedTextColor.AQUA)));
+        c = c.append(text(" "));
+        int marker = (int) Math.round(g.pos), mid = g.zoneStart + g.zoneLen / 2;
+        for (int i = 0; i < BAR; i++) {
+            boolean zone = i >= g.zoneStart && i < g.zoneStart + g.zoneLen;
+            c = c.append(text("█", i == marker ? NamedTextColor.WHITE : zone ? (Math.abs(i - mid) <= 1 ? NamedTextColor.GOLD : NamedTextColor.GREEN) : NamedTextColor.DARK_GRAY));
         }
-        inv.setItem(22, icon(Material.COMPASS, text("Click the bar when the rod is over the green zone!", NamedTextColor.YELLOW)));
+        return c.append(g.flash.isEmpty() ? text("  Right-click!", NamedTextColor.YELLOW) : text("  " + g.flash, g.flashColor));
     }
 
     private void tickFish(FishGame g) {
         if (g.over) return;
-        g.ticks += g.period;
-        if (g.ticks > getConfig().getInt("fishing.timeout-seconds", 20) * 20) {
+        if (!g.p.isOnline() || g.p.isDead()) { abortFish(g); return; }
+        g.age++;
+        if (g.age > g.timeout) {
             for (int i = g.round; i < g.rounds; i++) g.results[i] = 2;
+            g.flash = "Too slow!";
+            g.flashColor = NamedTextColor.RED;
             finishFish(g);
             return;
         }
-        int step = 1 + (g.round == g.rounds - 1 && g.rounds > 1 ? 1 : 0);
-        g.pos += g.dir * step;
-        if (g.pos > 8) { g.pos = 16 - g.pos; g.dir = -1; }
-        else if (g.pos < 0) { g.pos = -g.pos; g.dir = 1; }
-        drawFish(g);
+        if (g.age >= g.pauseUntil) {
+            g.flash = "";
+            double v = g.speed * (g.round == g.rounds - 1 && g.rounds > 1 ? 1.6 : 1.0);
+            g.pos += g.dir * v;
+            if (g.pos > BAR - 1) { g.pos = 2 * (BAR - 1) - g.pos; g.dir = -1; }
+            else if (g.pos < 0) { g.pos = -g.pos; g.dir = 1; }
+        }
+        g.p.sendActionBar(fishBar(g));
     }
 
-    @EventHandler public void onFishClick(InventoryClickEvent e) {
-        if (!(e.getView().getTopInventory().getHolder() instanceof FishGame g)) return;
-        e.setCancelled(true);
-        if (g.over || e.getRawSlot() < 9 || e.getRawSlot() > 17) return;
-        boolean hit = g.pos >= g.zone && g.pos < g.zone + g.size;
-        boolean perfect = hit && g.pos == g.zone + g.size / 2;
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onFishReel(PlayerInteractEvent e) {
+        FishGame g = fishGames.get(e.getPlayer().getUniqueId());
+        if (g == null) return;
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        e.setCancelled(true); // never cast a new line, open a chest or place a block while reeling
+        if (g.over || g.age < 6 || g.age < g.pauseUntil || g.age - g.lastClick < 3) return;
+        g.lastClick = g.age;
+        int marker = (int) Math.round(g.pos);
+        boolean hit = marker >= g.zoneStart && marker < g.zoneStart + g.zoneLen;
+        boolean perfect = hit && Math.abs(marker - (g.zoneStart + g.zoneLen / 2)) <= 1;
         g.results[g.round] = hit ? (perfect ? 3 : 1) : 2;
         if (hit) { g.hits++; if (perfect) g.perfects++; }
+        g.flash = perfect ? "PERFECT!" : hit ? "Hit!" : "Miss!";
+        g.flashColor = perfect ? NamedTextColor.GOLD : hit ? NamedTextColor.GREEN : NamedTextColor.RED;
         g.p.playSound(g.p.getLocation(), hit ? Sound.ENTITY_EXPERIENCE_ORB_PICKUP : Sound.ENTITY_VILLAGER_NO, 1f, perfect ? 1.6f : 1f);
         g.round++;
-        if (g.round >= g.rounds) { drawFish(g); finishFish(g); return; }
-        g.zone = ThreadLocalRandom.current().nextInt(0, 9 - g.size + 1);
-        g.pos = 0;
-        g.dir = 1;
-        drawFish(g);
+        if (g.round >= g.rounds) { finishFish(g); return; }
+        g.pauseUntil = g.age + 12;
+        newZone(g);
+        g.p.sendActionBar(fishBar(g));
     }
 
-    @EventHandler public void onFishClose(InventoryCloseEvent e) {
-        if (!(e.getInventory().getHolder() instanceof FishGame g) || g.over) return;
+    @EventHandler public void onHookLaunch(ProjectileLaunchEvent e) {
+        if (e.getEntity() instanceof FishHook h && h.getShooter() instanceof Player p && fishGames.containsKey(p.getUniqueId())) e.setCancelled(true);
+    }
+
+    @EventHandler public void onFishQuit(PlayerQuitEvent e) {
+        FishGame g = fishGames.get(e.getPlayer().getUniqueId());
+        if (g != null) abortFish(g);
+    }
+
+    private void abortFish(FishGame g) {
         g.over = true;
         if (g.task != null) g.task.cancel();
-        g.p.sendMessage(text("You let go of the line. The fish got away!", NamedTextColor.GRAY));
+        fishGames.remove(g.p.getUniqueId(), g);
     }
 
     private void finishFish(FishGame g) {
         g.over = true;
         if (g.task != null) g.task.cancel();
-        getServer().getScheduler().runTaskLater(this, () -> g.p.closeInventory(), 15L);
+        g.p.sendActionBar(fishBar(g));
+        // keep swallowing right-clicks for a moment so the last click does not cast the line again
+        getServer().getScheduler().runTaskLater(this, () -> fishGames.remove(g.p.getUniqueId(), g), 12L);
         completeCatch(g);
     }
 
@@ -2656,7 +2724,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof FishGame || e.getView().getTopInventory().getHolder() instanceof Dex || e.getView().getTopInventory().getHolder() instanceof TitleMenu) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof Dex || e.getView().getTopInventory().getHolder() instanceof TitleMenu) e.setCancelled(true);
     }
 
     private void tick() {
@@ -2860,7 +2928,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown. Once awake it rolls random events like the dragon, and below 25% health it enrages with meteors and sonic pulses.",
                     "Jobs: /job shows your Blacksmith and Angler levels. Crafting weapons raises Blacksmith, and a higher level means a better chance to forge Fine, Superior, Masterwork or Legendary weapons that hit harder.",
                     "Boss loot: totem bosses drop their own weapons with a tier and Advanced Enchantments. A bad-luck counter guarantees a Masterwork or better every few kills.",
-                    "Fishing: catching a fish starts a reeling minigame. Click when the rod is over the green zone. A tournament runs every hour and the best score wins fragments.",
+                    "Fishing: catching a fish starts a reeling minigame. Right-click when the marker on the action bar is over the green zone. A tournament runs every hour and the best score wins fragments.",
                     "Bestiary: /bestiary lists 100 fish species. Where and when you fish decides what you can catch, and discovering species earns rewards.",
                     "Titles: /title lets you equip a title you earned, shown next to your name in chat and the tab list."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
