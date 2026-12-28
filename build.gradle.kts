@@ -1,7 +1,7 @@
 plugins { java }
 
 group = "dev.wyrmfall"
-version = "1.6.0"
+version = "1.8.0"
 
 repositories { maven("https://repo.papermc.io/repository/maven-public/") }
 dependencies { compileOnly("io.papermc.paper:paper-api:26.3.build.+") }

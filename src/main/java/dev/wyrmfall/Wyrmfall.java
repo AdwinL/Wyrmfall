@@ -75,7 +75,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         public Inventory getInventory() { return inv; }
     }
     static final class FishGame implements InventoryHolder {
-        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over;
+        Inventory inv; Player p; ItemStack catchItem; BukkitTask task; boolean over; Location spot;
         int rounds, period, ticks, round, pos, dir = 1, zone, size, hits, perfects;
         int[] results = new int[5];
         public Inventory getInventory() { return inv; }
@@ -105,6 +105,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     static final class Stats {
         String name = "?"; int power, dragonKills, totems, bosses; double damage;
         int pity, fishCaught, tournamentWins, smithXp, anglerXp; double biggestFish;
+        int dexClaimed; String title = "";
+        final Map<String, double[]> dex = new HashMap<>();
+        final Set<String> titlesSeen = new HashSet<>();
     }
     record Power(int total, int offense, int defense, int enchants, int custom, int vanillaLevels, int customLevels) {}
     static final class Board implements InventoryHolder {
@@ -146,7 +149,6 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         saveDefaultConfig();
         pendingFile = new File(getDataFolder(), "pending.yml");
         pending = YamlConfiguration.loadConfiguration(pendingFile);
-        saveResource("ae-enchants-example.yml", false);
         loadLoot();
         seedWardenLoot();
         loadFragLoot();
@@ -834,6 +836,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 st.name = p.getName();
                 int pw = power(p).total();
                 if (pw > st.power) { st.power = pw; statsDirty = true; }
+                checkTitles(p, st);
             }
         if (statTick % 60 == 0 && statsDirty) saveStats();
     }
@@ -856,6 +859,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             st.damage = sec.getDouble("damage");
             st.pity = sec.getInt("pity"); st.fishCaught = sec.getInt("caught"); st.tournamentWins = sec.getInt("wins");
             st.smithXp = sec.getInt("smith"); st.anglerXp = sec.getInt("angler"); st.biggestFish = sec.getDouble("biggest");
+            st.dexClaimed = sec.getInt("dexclaimed"); st.title = sec.getString("title", "");
+            st.titlesSeen.addAll(sec.getStringList("seen"));
+            ConfigurationSection dx = sec.getConfigurationSection("dex");
+            if (dx != null) for (String k : dx.getKeys(false)) st.dex.put(k, new double[]{dx.getInt(k + ".count"), dx.getDouble(k + ".best")});
             stats.put(UUID.fromString(id), st);
         }
     }
@@ -868,6 +875,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             y.set(b + "totems", st.totems); y.set(b + "bosses", st.bosses); y.set(b + "damage", st.damage);
             y.set(b + "pity", st.pity); y.set(b + "caught", st.fishCaught); y.set(b + "wins", st.tournamentWins);
             y.set(b + "smith", st.smithXp); y.set(b + "angler", st.anglerXp); y.set(b + "biggest", st.biggestFish);
+            y.set(b + "dexclaimed", st.dexClaimed); y.set(b + "title", st.title); y.set(b + "seen", new ArrayList<>(st.titlesSeen));
+            st.dex.forEach((k, v) -> { y.set(b + "dex." + k + ".count", (int) v[0]); y.set(b + "dex." + k + ".best", v[1]); });
         });
         try { y.save(statsFile); } catch (IOException ex) { getLogger().warning(ex.getMessage()); }
         statsDirty = false;
@@ -876,7 +885,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private static double value(Stats st, String cat) {
         return switch (cat) {
             case "power" -> st.power; case "dragon" -> st.dragonKills; case "damage" -> st.damage;
-            case "totems" -> st.totems; case "fish" -> st.biggestFish; case "caught" -> st.fishCaught; case "wins" -> st.tournamentWins; default -> st.bosses;
+            case "totems" -> st.totems; case "fish" -> st.biggestFish; case "caught" -> st.fishCaught; case "wins" -> st.tournamentWins; case "dex" -> st.dex.size(); default -> st.bosses;
         };
     }
 
@@ -1411,6 +1420,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             l.add(new String[]{"fish", "Biggest Fish", "TROPICAL_FISH"});
             l.add(new String[]{"caught", "Fish Caught", "FISHING_ROD"});
             l.add(new String[]{"wins", "Tournament Wins", "NAUTILUS_SHELL"});
+            l.add(new String[]{"dex", "Bestiary", "BOOK"});
         }
         return l;
     }
@@ -1424,14 +1434,16 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         Player p = e.getPlayer();
         if (p.getOpenInventory().getTopInventory().getHolder() instanceof FishGame) return;
         ItemStack base = it.getItemStack().clone();
+        Location spot = e.getHook().getLocation().clone();
         it.remove();
         e.setExpToDrop(0);
-        getServer().getScheduler().runTask(this, () -> { if (p.isOnline()) startFishGame(p, base); });
+        getServer().getScheduler().runTask(this, () -> { if (p.isOnline()) startFishGame(p, base, spot); });
     }
 
-    private void startFishGame(Player p, ItemStack base) {
+    private void startFishGame(Player p, ItemStack base, Location spot) {
         FishGame g = new FishGame();
         g.p = p;
+        g.spot = spot;
         g.catchItem = base;
         g.rounds = Math.max(1, Math.min(5, getConfig().getInt("fishing.rounds", 3)));
         g.period = Math.max(1, getConfig().getInt("fishing.speed-ticks", 3));
@@ -1509,14 +1521,190 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         completeCatch(g);
     }
 
-    private static double[] fishRange(Material m) {
-        return switch (m) {
-            case COD -> new double[]{25, 90};
-            case SALMON -> new double[]{40, 120};
-            case TROPICAL_FISH -> new double[]{5, 25};
-            case PUFFERFISH -> new double[]{15, 45};
-            default -> null;
-        };
+    // ---------- fish species ----------
+    record Fish(String id, String name, Material base, int rarity, double min, double max, String habitat, String time) {}
+    private static final String[] RARITIES = {"Common", "Uncommon", "Rare", "Epic", "Legendary"};
+    private static final NamedTextColor[] RARITY_COLORS = {NamedTextColor.WHITE, NamedTextColor.GREEN, NamedTextColor.BLUE, NamedTextColor.DARK_PURPLE, NamedTextColor.GOLD};
+    private static final Map<String, String> HABITAT_NAMES = Map.ofEntries(
+            Map.entry("ANY", "Anywhere"), Map.entry("FRESH", "Freshwater"), Map.entry("LAKE", "Lakes"), Map.entry("RIVER", "Rivers"),
+            Map.entry("SWAMP", "Swamps"), Map.entry("JUNGLE", "Jungles"), Map.entry("COLD", "Cold biomes"), Map.entry("WARM", "Warm biomes"),
+            Map.entry("SALT", "Any ocean"), Map.entry("OCEAN", "Shallow oceans"), Map.entry("DEEP", "Deep oceans"), Map.entry("CAVE", "Caves"));
+    private static final Map<String, String> TIME_NAMES = Map.of("ANY", "Any time", "DAY", "Daytime", "NIGHT", "Night", "RAIN", "Rain");
+    // name|item|rarity 0-4|min cm|max cm|habitat|time   (keep the order: the bestiary numbers follow it)
+    private static final String FISH_DATA = """
+            Silver Sprat|COD|0|6|14|ANY|ANY
+            Driftfin|COD|0|12|30|ANY|ANY
+            Sunscale|SALMON|0|20|45|ANY|DAY
+            Puffling|PUFFERFISH|0|8|18|ANY|ANY
+            Moonscale|SALMON|1|20|45|ANY|NIGHT
+            Lantern Minnow|TROPICAL_FISH|1|6|14|ANY|NIGHT
+            Dawnbass|COD|1|25|55|ANY|DAY
+            Stormfin|SALMON|2|30|70|ANY|RAIN
+            Whisperfin|COD|2|20|40|ANY|NIGHT
+            Glimmer Carp|SALMON|2|40|85|ANY|ANY
+            Thunder Eel|COD|3|60|140|ANY|RAIN
+            Brown Trout|SALMON|0|25|60|FRESH|ANY
+            Rainbow Trout|SALMON|0|25|65|FRESH|DAY
+            Pond Bream|COD|0|15|35|FRESH|ANY
+            Yellow Perch|COD|0|15|35|FRESH|ANY
+            Bluegill|TROPICAL_FISH|0|8|20|FRESH|DAY
+            Common Carp|COD|0|30|80|FRESH|ANY
+            Northern Pike|COD|1|50|120|FRESH|ANY
+            Zander|COD|1|40|90|FRESH|NIGHT
+            Catfish|COD|1|60|150|FRESH|NIGHT
+            Golden Tench|COD|2|30|60|FRESH|DAY
+            Mirror Carp|SALMON|2|50|110|FRESH|ANY
+            Ghost Pike|COD|3|90|190|FRESH|NIGHT
+            Pearl Sturgeon|SALMON|4|150|300|FRESH|ANY
+            Meadow Chub|COD|0|15|35|LAKE|DAY
+            Lilypad Frogfish|TROPICAL_FISH|0|6|15|LAKE|ANY
+            Forest Whitefish|SALMON|1|30|60|LAKE|ANY
+            Mirror Pike|COD|1|45|100|LAKE|DAY
+            Hollow Walleye|COD|2|45|90|LAKE|NIGHT
+            Crystal Char|SALMON|2|35|70|LAKE|ANY
+            Elder Sturgeon|SALMON|3|120|250|LAKE|ANY
+            Lakewarden|COD|3|140|260|LAKE|NIGHT
+            River Chub|COD|0|15|40|RIVER|ANY
+            Stream Dace|COD|0|10|25|RIVER|DAY
+            Pebble Loach|COD|0|8|18|RIVER|ANY
+            River Salmon|SALMON|0|50|100|RIVER|ANY
+            Current Eel|COD|1|50|110|RIVER|NIGHT
+            Rapids Trout|SALMON|1|35|75|RIVER|DAY
+            Mossback Gar|COD|2|80|170|RIVER|ANY
+            Silverrun Salmon|SALMON|2|70|130|RIVER|DAY
+            Whirlpool Ray|COD|3|90|180|RIVER|RAIN
+            Kingfin|SALMON|3|110|200|RIVER|ANY
+            Mud Loach|COD|0|10|25|SWAMP|ANY
+            Bog Eel|COD|0|40|90|SWAMP|NIGHT
+            Mangrove Snapper|SALMON|1|30|60|SWAMP|DAY
+            Swamp Gar|COD|1|60|140|SWAMP|ANY
+            Hag Catfish|COD|2|70|160|SWAMP|NIGHT
+            Toadstool Puffer|PUFFERFISH|2|15|35|SWAMP|RAIN
+            Marsh Leviathan|COD|4|200|380|SWAMP|NIGHT
+            Rainbow Piranha|TROPICAL_FISH|0|8|20|JUNGLE|ANY
+            Vine Tetra|TROPICAL_FISH|0|3|8|JUNGLE|ANY
+            Canopy Cichlid|TROPICAL_FISH|1|10|25|JUNGLE|DAY
+            Emerald Arowana|SALMON|1|60|110|JUNGLE|ANY
+            Poison Dart Puffer|PUFFERFISH|2|10|25|JUNGLE|ANY
+            Amazon Giant|COD|3|140|260|JUNGLE|NIGHT
+            Jade Dragonfish|SALMON|4|120|220|JUNGLE|RAIN
+            Frostfin|COD|0|12|30|COLD|ANY
+            Snow Grayling|SALMON|0|25|50|COLD|DAY
+            Arctic Char|SALMON|1|35|75|COLD|ANY
+            Glacier Cod|COD|1|50|110|COLD|ANY
+            Rime Pike|COD|2|60|130|COLD|NIGHT
+            Snowdrift Puffer|PUFFERFISH|2|12|28|COLD|ANY
+            Aurora Salmon|SALMON|3|80|150|COLD|NIGHT
+            Frostwyrm Pike|COD|4|180|320|COLD|NIGHT
+            Dune Tetra|TROPICAL_FISH|0|4|10|WARM|DAY
+            Oasis Cichlid|TROPICAL_FISH|0|7|16|WARM|DAY
+            Sandskipper|COD|1|20|45|WARM|DAY
+            Mesa Redfin|SALMON|1|30|60|WARM|DAY
+            Scorchscale|COD|2|50|100|WARM|DAY
+            Mirage Ray|COD|3|90|170|WARM|ANY
+            Sea Sprat|COD|0|8|18|SALT|ANY
+            Herring|COD|0|15|35|SALT|ANY
+            Mackerel|COD|0|25|45|SALT|DAY
+            Sardine|COD|0|10|20|SALT|ANY
+            Sea Bass|COD|1|40|90|SALT|ANY
+            Tuna|SALMON|1|80|200|SALT|DAY
+            Swordfin|SALMON|2|120|260|SALT|ANY
+            Great Marlin|SALMON|3|200|400|SALT|DAY
+            Coral Butterflyfish|TROPICAL_FISH|0|6|14|OCEAN|DAY
+            Clownfin|TROPICAL_FISH|0|5|12|OCEAN|DAY
+            Blue Tang|TROPICAL_FISH|1|10|25|OCEAN|DAY
+            Lionfin|PUFFERFISH|1|15|35|OCEAN|ANY
+            Harbor Skate|COD|1|40|90|OCEAN|ANY
+            Pufferking|PUFFERFISH|2|25|50|OCEAN|ANY
+            Reef Shark Pup|COD|2|90|180|OCEAN|NIGHT
+            Sunken Moonfish|SALMON|3|150|300|OCEAN|NIGHT
+            Lanternfish|COD|0|8|18|DEEP|ANY
+            Deepwater Cod|COD|1|60|130|DEEP|ANY
+            Gulper Eel|COD|1|70|150|DEEP|ANY
+            Anglerfish|COD|2|50|110|DEEP|NIGHT
+            Viperfish|COD|2|40|90|DEEP|ANY
+            Abyssal Ray|COD|3|180|350|DEEP|ANY
+            Ghostshark|COD|3|200|400|DEEP|NIGHT
+            Abyssal Behemoth|COD|4|400|800|DEEP|NIGHT
+            Blind Cavefish|COD|0|6|15|CAVE|ANY
+            Glowfin Tetra|TROPICAL_FISH|1|5|12|CAVE|ANY
+            Moss Salamanderfish|TROPICAL_FISH|1|8|20|CAVE|ANY
+            Stalactite Eel|COD|2|50|120|CAVE|ANY
+            Geode Puffer|PUFFERFISH|3|20|40|CAVE|ANY
+            Sculk Lurker|COD|3|80|160|CAVE|ANY
+            """;
+    private static final List<Fish> FISH = parseFish();
+
+    private static List<Fish> parseFish() {
+        List<Fish> l = new ArrayList<>();
+        for (String line : FISH_DATA.strip().split("\n")) {
+            String[] a = line.trim().split("\\|");
+            l.add(new Fish(a[0].toLowerCase().replace(' ', '_'), a[0], Material.valueOf(a[1]), Integer.parseInt(a[2]),
+                    Double.parseDouble(a[3]), Double.parseDouble(a[4]), a[5], a[6]));
+        }
+        return List.copyOf(l);
+    }
+
+    private static boolean isFishItem(Material m) {
+        return m == Material.COD || m == Material.SALMON || m == Material.TROPICAL_FISH || m == Material.PUFFERFISH;
+    }
+
+    private static String habitatAt(Location l) {
+        if (l.getY() < 55 && l.getBlock().getLightFromSky() == 0) return "CAVE";
+        String b = l.getWorld().getBiome(l).getKey().getKey();
+        if (b.contains("ocean")) return b.contains("deep") ? "DEEP" : "OCEAN";
+        if (b.contains("river")) return "RIVER";
+        if (b.contains("swamp") || b.contains("mangrove")) return "SWAMP";
+        if (b.contains("jungle") || b.contains("bamboo")) return "JUNGLE";
+        if (b.contains("snow") || b.contains("frozen") || b.contains("ice") || b.contains("taiga") || b.contains("grove") || b.contains("peaks") || b.contains("cold")) return "COLD";
+        if (b.contains("desert") || b.contains("savanna") || b.contains("badlands") || b.contains("mesa")) return "WARM";
+        if (b.contains("lush") || b.contains("dripstone") || b.contains("deep_dark")) return "CAVE";
+        if (b.contains("beach")) return "OCEAN";
+        return "LAKE";
+    }
+
+    private static boolean habitatMatches(String want, String here) {
+        return want.equals("ANY") || want.equals(here)
+                || (want.equals("FRESH") && List.of("LAKE", "RIVER", "SWAMP", "JUNGLE").contains(here))
+                || (want.equals("SALT") && List.of("OCEAN", "DEEP").contains(here));
+    }
+
+    private Fish pickFish(Location at, int hits, int perfects, int level) {
+        World w = at.getWorld();
+        String here = habitatAt(at);
+        boolean night = w.getTime() >= 13000, rain = w.hasStorm();
+        double luck = 1 + 0.25 * (hits - 1) + 0.15 * perfects + 0.02 * level;
+        double[] base = {60, 25, 10, 4, 1};
+        List<Fish> pool = new ArrayList<>();
+        List<Double> weights = new ArrayList<>();
+        double total = 0;
+        for (Fish f : FISH) {
+            if (!habitatMatches(f.habitat(), here)) continue;
+            if ((f.time().equals("DAY") && night) || (f.time().equals("NIGHT") && !night) || (f.time().equals("RAIN") && !rain)) continue;
+            double wgt = base[f.rarity()] * (f.rarity() >= 2 ? luck : 1.0);
+            pool.add(f);
+            weights.add(wgt);
+            total += wgt;
+        }
+        if (pool.isEmpty()) return FISH.get(0);
+        double roll = ThreadLocalRandom.current().nextDouble(total);
+        for (int i = 0; i < pool.size(); i++) { roll -= weights.get(i); if (roll < 0) return pool.get(i); }
+        return pool.get(0);
+    }
+
+    private ItemStack fishItem(Fish f, double len, String size, String who, boolean trophy) {
+        NamedTextColor c = RARITY_COLORS[f.rarity()];
+        ItemStack item = new ItemStack(f.base());
+        ItemMeta meta = item.getItemMeta();
+        meta.itemName(text((size.isEmpty() ? "" : size + " ") + f.name() + " (" + len + " cm)", c));
+        meta.lore(List.of(text(RARITIES[f.rarity()] + " fish", c), text("Length: " + len + " cm", NamedTextColor.GRAY),
+                text("Habitat: " + HABITAT_NAMES.getOrDefault(f.habitat(), f.habitat()), NamedTextColor.DARK_GRAY),
+                text("Caught by " + who, NamedTextColor.DARK_GRAY)));
+        meta.getPersistentDataContainer().set(nk("fishlen"), PersistentDataType.DOUBLE, len);
+        meta.getPersistentDataContainer().set(nk("fishspecies"), PersistentDataType.STRING, f.id());
+        if (trophy || f.rarity() >= 3) meta.setEnchantmentGlintOverride(true);
+        item.setItemMeta(meta);
+        return item;
     }
 
     private void completeCatch(FishGame g) {
@@ -1530,33 +1718,203 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             gainXp(p, st, "angler", 1);
             return;
         }
-        ItemStack item = g.catchItem;
-        double[] range = fishRange(item.getType());
-        if (range == null) {
-            give(p.getUniqueId(), item);
-            p.sendMessage(text("You reeled in ", NamedTextColor.AQUA).append(item.effectiveName()).append(text("!", NamedTextColor.AQUA)));
+        int bonusXp = 0;
+        if (!isFishItem(g.catchItem.getType())) {
+            give(p.getUniqueId(), g.catchItem);
+            p.sendMessage(text("You reeled in ", NamedTextColor.AQUA).append(g.catchItem.effectiveName()).append(text("!", NamedTextColor.AQUA)));
         } else {
-            String quality = g.hits >= 3 ? "Prized" : g.hits == 2 ? "Fine" : "Common";
-            NamedTextColor color = g.hits >= 3 ? NamedTextColor.AQUA : g.hits == 2 ? NamedTextColor.GREEN : NamedTextColor.WHITE;
+            Fish f = pickFish(g.spot != null ? g.spot : p.getLocation(), g.hits, g.perfects, lvl);
+            String size = g.hits >= 3 ? "Prized" : g.hits == 2 ? "Fine" : "";
             double mult = 0.7 + 0.15 * g.hits + 0.05 * g.perfects + 0.012 * lvl;
-            boolean legendary = g.hits >= 3 && random.nextDouble(100) < 2 + 0.2 * lvl;
-            if (legendary) { mult *= 1.4; quality = "Legendary"; color = NamedTextColor.GOLD; }
-            double len = Math.round((range[0] + random.nextDouble() * (range[1] - range[0])) * mult * 10) / 10.0;
-            String fish = item.getType().name().toLowerCase().replace('_', ' ');
-            ItemMeta meta = item.getItemMeta();
-            meta.itemName(text(quality + " " + fish + " (" + len + " cm)", color));
-            meta.lore(List.of(text("Length: " + len + " cm", NamedTextColor.GRAY), text("Caught by " + p.getName(), NamedTextColor.DARK_GRAY)));
-            meta.getPersistentDataContainer().set(nk("fishlen"), PersistentDataType.DOUBLE, len);
-            if (legendary) meta.setEnchantmentGlintOverride(true);
-            item.setItemMeta(meta);
-            give(p.getUniqueId(), item);
+            boolean trophy = g.hits >= 3 && random.nextDouble(100) < 2 + 0.2 * lvl;
+            if (trophy) { mult *= 1.4; size = "Trophy"; }
+            double len = Math.round((f.min() + random.nextDouble() * (f.max() - f.min())) * mult * 10) / 10.0;
+            give(p.getUniqueId(), fishItem(f, len, size, p.getName(), trophy));
+            boolean isNew = !st.dex.containsKey(f.id());
+            double[] rec = st.dex.computeIfAbsent(f.id(), k -> new double[2]);
+            rec[0]++;
+            if (len > rec[1]) rec[1] = len;
             st.fishCaught++;
             if (len > st.biggestFish) st.biggestFish = len;
-            p.sendMessage(text("You caught a " + quality + " " + fish + "! " + len + " cm", color));
-            submitTournament(p, len);
+            p.sendMessage(text("You caught a " + (size.isEmpty() ? "" : size + " ") + f.name() + "! " + len + " cm  [" + RARITIES[f.rarity()] + "]", RARITY_COLORS[f.rarity()]));
+            if (isNew) discovered(p, st, f);
+            bonusXp = 3 * f.rarity();
+            submitTournament(p, f, len);
         }
-        gainXp(p, st, "angler", 10 * g.hits + 3 * g.perfects);
+        gainXp(p, st, "angler", 10 * g.hits + 3 * g.perfects + bonusXp);
         statsDirty = true;
+    }
+
+    // ---------- bestiary ----------
+    private void discovered(Player p, Stats st, Fish f) {
+        NamedTextColor c = RARITY_COLORS[f.rarity()];
+        p.showTitle(Title.title(text("NEW SPECIES!", c), text(f.name() + "  -  " + RARITIES[f.rarity()], NamedTextColor.GRAY)));
+        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
+        p.sendMessage(text("Bestiary: " + st.dex.size() + " / " + FISH.size() + " species discovered.", NamedTextColor.GOLD));
+        if (f.rarity() == 4) Bukkit.broadcast(text(p.getName() + " discovered the legendary " + f.name() + "!", NamedTextColor.GOLD));
+        gainXp(p, st, "angler", new int[]{5, 10, 25, 60, 150}[f.rarity()]);
+        ConfigurationSection ms = getConfig().getConfigurationSection("bestiary.milestones");
+        if (ms == null) return;
+        int count = st.dex.size();
+        List<Integer> marks = ms.getKeys(false).stream().map(Integer::parseInt).sorted().toList();
+        for (int m : marks) {
+            if (m > count || m <= st.dexClaimed) continue;
+            st.dexClaimed = m;
+            give(p.getUniqueId(), fragmentItem("end", ms.getInt(String.valueOf(m))));
+            p.sendMessage(text("Bestiary milestone " + m + "! You received " + ms.getInt(String.valueOf(m)) + " Fragments of the End.", NamedTextColor.GOLD));
+            if (m >= FISH.size()) {
+                give(p.getUniqueId(), fragmentItem("dragon", getConfig().getInt("bestiary.complete-dragon-fragments", 3)));
+                Bukkit.broadcast(text(p.getName() + " completed the fish bestiary!", NamedTextColor.GOLD));
+            }
+        }
+    }
+
+    static final class Dex implements InventoryHolder {
+        Inventory inv; int page;
+        public Inventory getInventory() { return inv; }
+    }
+
+    private void openDex(Player p, int page) {
+        Dex d = new Dex();
+        d.page = page;
+        d.inv = Bukkit.createInventory(d, 54, text("Fish Bestiary", NamedTextColor.AQUA));
+        drawDex(d, p);
+        p.openInventory(d.inv);
+    }
+
+    private void drawDex(Dex d, Player p) {
+        Stats st = stat(p.getUniqueId());
+        int pages = (FISH.size() + 44) / 45;
+        d.page = Math.max(0, Math.min(pages - 1, d.page));
+        d.inv.clear();
+        for (int i = 0; i < 45; i++) {
+            int idx = d.page * 45 + i;
+            if (idx >= FISH.size()) break;
+            Fish f = FISH.get(idx);
+            double[] rec = st.dex.get(f.id());
+            if (rec == null)
+                d.inv.setItem(i, icon(Material.GRAY_DYE, text("#" + (idx + 1) + "  ???", NamedTextColor.DARK_GRAY),
+                        text("Habitat: " + HABITAT_NAMES.getOrDefault(f.habitat(), f.habitat()), NamedTextColor.GRAY),
+                        text("Active: " + TIME_NAMES.getOrDefault(f.time(), f.time()), NamedTextColor.GRAY),
+                        text("Not discovered yet", NamedTextColor.DARK_GRAY)));
+            else
+                d.inv.setItem(i, icon(f.base(), text("#" + (idx + 1) + "  " + f.name(), RARITY_COLORS[f.rarity()]),
+                        text(RARITIES[f.rarity()], RARITY_COLORS[f.rarity()]),
+                        text("Habitat: " + HABITAT_NAMES.getOrDefault(f.habitat(), f.habitat()), NamedTextColor.GRAY),
+                        text("Active: " + TIME_NAMES.getOrDefault(f.time(), f.time()), NamedTextColor.GRAY),
+                        text("Caught: " + (int) rec[0], NamedTextColor.YELLOW),
+                        text("Best: " + rec[1] + " cm", NamedTextColor.YELLOW)));
+        }
+        ItemStack pane = icon(Material.GRAY_STAINED_GLASS_PANE, Component.text(" "));
+        for (int i = 45; i < 54; i++) d.inv.setItem(i, pane);
+        if (d.page > 0) d.inv.setItem(45, icon(Material.ARROW, text("Previous page", NamedTextColor.YELLOW)));
+        if (d.page < pages - 1) d.inv.setItem(53, icon(Material.ARROW, text("Next page", NamedTextColor.YELLOW)));
+        d.inv.setItem(49, icon(Material.BOOK, text("Bestiary: " + st.dex.size() + " / " + FISH.size() + "  (" + (100 * st.dex.size() / FISH.size()) + "%)", NamedTextColor.GOLD),
+                text("Page " + (d.page + 1) + " / " + pages, NamedTextColor.GRAY)));
+    }
+
+    @EventHandler public void onDexClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof Dex d)) return;
+        e.setCancelled(true);
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (e.getRawSlot() == 45) { d.page--; drawDex(d, p); }
+        else if (e.getRawSlot() == 53) { d.page++; drawDex(d, p); }
+    }
+
+    // ---------- titles ----------
+    private record TitleDef(String id, String name, NamedTextColor color, String req, boolean fishing, java.util.function.Predicate<Stats> test) {}
+
+    private final List<TitleDef> titleDefs = List.of(
+            new TitleDef("wanderer", "Wanderer", NamedTextColor.GRAY, "Everyone starts here", false, st -> true),
+            new TitleDef("delver", "Delver", NamedTextColor.GREEN, "Clear 3 totems", false, st -> st.totems >= 3),
+            new TitleDef("raider", "Raider", NamedTextColor.YELLOW, "Slay 1 boss", false, st -> st.bosses >= 1),
+            new TitleDef("bosshunter", "Boss Hunter", NamedTextColor.GOLD, "Slay 10 bosses", false, st -> st.bosses >= 10),
+            new TitleDef("dragonslayer", "Dragonslayer", NamedTextColor.DARK_PURPLE, "Fight in 1 dragon kill", false, st -> st.dragonKills >= 1),
+            new TitleDef("wyrmbane", "Wyrmbane", NamedTextColor.DARK_RED, "Fight in 5 dragon kills", false, st -> st.dragonKills >= 5),
+            new TitleDef("smith", "Journeyman Smith", NamedTextColor.GRAY, "Reach Blacksmith level 10", false, st -> jobLevel(st.smithXp) >= 10),
+            new TitleDef("mastersmith", "Master Smith", NamedTextColor.GOLD, "Reach Blacksmith level 25", false, st -> jobLevel(st.smithXp) >= 25),
+            new TitleDef("veteran", "Veteran", NamedTextColor.GREEN, "Reach 150 power", false, st -> st.power >= 150),
+            new TitleDef("champion", "Champion", NamedTextColor.GOLD, "Reach 300 power", false, st -> st.power >= 300),
+            new TitleDef("angler", "Angler", NamedTextColor.AQUA, "Reach Angler level 5", true, st -> jobLevel(st.anglerXp) >= 5),
+            new TitleDef("masterangler", "Master Angler", NamedTextColor.DARK_AQUA, "Reach Angler level 25", true, st -> jobLevel(st.anglerXp) >= 25),
+            new TitleDef("collector", "Collector", NamedTextColor.GREEN, "Discover 25 fish species", true, st -> st.dex.size() >= 25),
+            new TitleDef("naturalist", "Naturalist", NamedTextColor.BLUE, "Discover 50 fish species", true, st -> st.dex.size() >= 50),
+            new TitleDef("ichthyologist", "Ichthyologist", NamedTextColor.DARK_PURPLE, "Discover 75 fish species", true, st -> st.dex.size() >= 75),
+            new TitleDef("abyssmaster", "Abyss Master", NamedTextColor.GOLD, "Complete the fish bestiary", true, st -> st.dex.size() >= FISH.size()),
+            new TitleDef("tourneychamp", "Tournament Champion", NamedTextColor.GOLD, "Win a fishing tournament", true, st -> st.tournamentWins >= 1),
+            new TitleDef("grandchamp", "Grand Champion", NamedTextColor.RED, "Win 5 fishing tournaments", true, st -> st.tournamentWins >= 5));
+
+    static final class TitleMenu implements InventoryHolder {
+        Inventory inv;
+        public Inventory getInventory() { return inv; }
+    }
+
+    private List<TitleDef> visibleTitles() {
+        boolean fish = getConfig().getBoolean("fishing.enabled", true);
+        return titleDefs.stream().filter(t -> fish || !t.fishing()).toList();
+    }
+
+    private void applyTitle(Player p) {
+        Stats st = stat(p.getUniqueId());
+        TitleDef t = !getConfig().getBoolean("titles.enabled", true) ? null
+                : visibleTitles().stream().filter(d -> d.id().equals(st.title)).findFirst().orElse(null);
+        if (t == null || !t.test().test(st)) { p.displayName(null); p.playerListName(null); return; }
+        Component full = text("[" + t.name() + "] ", t.color()).append(text(p.getName(), NamedTextColor.WHITE));
+        p.displayName(getConfig().getBoolean("titles.in-chat", true) ? full : null);
+        p.playerListName(getConfig().getBoolean("titles.in-tab", true) ? full : null);
+    }
+
+    private void checkTitles(Player p, Stats st) {
+        if (!getConfig().getBoolean("titles.enabled", true)) return;
+        List<String> fresh = new ArrayList<>();
+        for (TitleDef t : visibleTitles())
+            if (t.test().test(st) && st.titlesSeen.add(t.id()) && !t.id().equals("wanderer")) fresh.add(t.name());
+        if (fresh.isEmpty()) return;
+        statsDirty = true;
+        p.sendMessage(text("Title" + (fresh.size() > 1 ? "s" : "") + " unlocked: " + String.join(", ", fresh) + ". Use /title to equip.", NamedTextColor.GOLD));
+        p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1.5f);
+    }
+
+    private void openTitles(Player p) {
+        if (!getConfig().getBoolean("titles.enabled", true)) { p.sendMessage(text("Titles are turned off.", NamedTextColor.GRAY)); return; }
+        TitleMenu m = new TitleMenu();
+        m.inv = Bukkit.createInventory(m, 54, text("Titles", NamedTextColor.GOLD));
+        drawTitles(m, p);
+        p.openInventory(m.inv);
+    }
+
+    private void drawTitles(TitleMenu m, Player p) {
+        Stats st = stat(p.getUniqueId());
+        m.inv.clear();
+        var list = visibleTitles();
+        for (int i = 0; i < Math.min(45, list.size()); i++) {
+            TitleDef t = list.get(i);
+            boolean unlocked = t.test().test(st), on = t.id().equals(st.title);
+            ItemStack it = unlocked
+                    ? icon(Material.NAME_TAG, text("[" + t.name() + "]", t.color()), text(on ? "Equipped - click to remove" : "Click to equip", on ? NamedTextColor.GREEN : NamedTextColor.GRAY), text(t.req(), NamedTextColor.DARK_GRAY))
+                    : icon(Material.GRAY_DYE, text("[" + t.name() + "]", NamedTextColor.DARK_GRAY), text("Locked", NamedTextColor.RED), text(t.req(), NamedTextColor.GRAY));
+            if (on) { ItemMeta mm = it.getItemMeta(); mm.setEnchantmentGlintOverride(true); it.setItemMeta(mm); }
+            m.inv.setItem(i, it);
+        }
+        m.inv.setItem(49, icon(Material.BARRIER, text("Remove title", NamedTextColor.RED)));
+    }
+
+    @EventHandler public void onTitleClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof TitleMenu m)) return;
+        e.setCancelled(true);
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        Stats st = stat(p.getUniqueId());
+        var list = visibleTitles();
+        int slot = e.getRawSlot();
+        if (slot == 49) st.title = "";
+        else if (slot >= 0 && slot < Math.min(45, list.size())) {
+            TitleDef t = list.get(slot);
+            if (!t.test().test(st)) { p.sendMessage(text("Locked: " + t.req(), NamedTextColor.RED)); return; }
+            st.title = t.id().equals(st.title) ? "" : t.id();
+        } else return;
+        statsDirty = true;
+        applyTitle(p);
+        drawTitles(m, p);
     }
 
     // ---------- fishing tournament ----------
@@ -1564,12 +1922,13 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         return tourScores.entrySet().stream().sorted(Map.Entry.<UUID, Double>comparingByValue().reversed()).toList();
     }
 
-    private void submitTournament(Player p, double len) {
-        if (tourEnd <= 0 || len <= tourScores.getOrDefault(p.getUniqueId(), 0.0)) return;
-        tourScores.put(p.getUniqueId(), len);
-        p.sendMessage(text("Tournament entry: " + len + " cm", NamedTextColor.AQUA));
+    private void submitTournament(Player p, Fish f, double len) {
+        double pts = Math.round((len / f.max() * 100 + new int[]{0, 5, 15, 30, 50}[f.rarity()]) * 10) / 10.0;
+        if (tourEnd <= 0 || pts <= tourScores.getOrDefault(p.getUniqueId(), 0.0)) return;
+        tourScores.put(p.getUniqueId(), pts);
+        p.sendMessage(text("Tournament entry: " + f.name() + " " + len + " cm = " + pts + " points", NamedTextColor.AQUA));
         if (tourRanking().get(0).getKey().equals(p.getUniqueId()))
-            Bukkit.broadcast(text(p.getName() + " takes the tournament lead with " + len + " cm!", NamedTextColor.AQUA));
+            Bukkit.broadcast(text(p.getName() + " takes the tournament lead with " + pts + " points!", NamedTextColor.AQUA));
     }
 
     private void tickTournament() {
@@ -1598,7 +1957,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         tourEnd = tourStart + minutes * 60000L;
         tourBar = net.kyori.adventure.bossbar.BossBar.bossBar(text("Fishing Tournament", NamedTextColor.AQUA), 1f,
                 net.kyori.adventure.bossbar.BossBar.Color.BLUE, net.kyori.adventure.bossbar.BossBar.Overlay.PROGRESS);
-        Bukkit.broadcast(text("FISHING TOURNAMENT! Catch the biggest fish in the next " + minutes + " minutes.", NamedTextColor.AQUA));
+        Bukkit.broadcast(text("FISHING TOURNAMENT! Score the most points in " + minutes + " minutes. Rarer and bigger fish score more.", NamedTextColor.AQUA));
         for (Player p : Bukkit.getOnlinePlayers()) p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 0.6f);
     }
 
@@ -1606,7 +1965,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         long left = Math.max(0, tourEnd - now);
         tourBar.progress((float) (left / (double) (tourEnd - tourStart)));
         var rank = tourRanking();
-        String leader = rank.isEmpty() ? "no catches yet" : name(rank.get(0).getKey()) + " " + String.format("%.1f", rank.get(0).getValue()) + " cm";
+        String leader = rank.isEmpty() ? "no catches yet" : name(rank.get(0).getKey()) + " " + String.format("%.1f", rank.get(0).getValue()) + " pts";
         tourBar.name(text("Fishing Tournament  " + (left / 60000) + ":" + String.format("%02d", left / 1000 % 60) + "  |  " + leader, NamedTextColor.AQUA));
         for (Player p : Bukkit.getOnlinePlayers()) p.showBossBar(tourBar);
     }
@@ -1626,7 +1985,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         List<Integer> rewards = getConfig().getIntegerList("fishing.tournament.rewards");
         for (int i = 0; i < Math.min(3, rank.size()); i++) {
             var en = rank.get(i);
-            Bukkit.broadcast(text("#" + (i + 1) + " " + name(en.getKey()) + " - " + String.format("%.1f", en.getValue()) + " cm", NamedTextColor.YELLOW));
+            Bukkit.broadcast(text("#" + (i + 1) + " " + name(en.getKey()) + " - " + String.format("%.1f", en.getValue()) + " pts", NamedTextColor.YELLOW));
             int amount = i < rewards.size() ? rewards.get(i) : 0;
             if (amount > 0) give(en.getKey(), fragmentItem("end", amount));
             if (i == 0) {
@@ -1650,7 +2009,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             s.sendMessage(text("Tournament running: " + (left / 60000) + ":" + String.format("%02d", left / 1000 % 60) + " left", NamedTextColor.AQUA));
             var rank = tourRanking();
             for (int i = 0; i < Math.min(5, rank.size()); i++)
-                s.sendMessage(text("#" + (i + 1) + " " + name(rank.get(i).getKey()) + " - " + String.format("%.1f", rank.get(i).getValue()) + " cm", NamedTextColor.YELLOW));
+                s.sendMessage(text("#" + (i + 1) + " " + name(rank.get(i).getKey()) + " - " + String.format("%.1f", rank.get(i).getValue()) + " pts", NamedTextColor.YELLOW));
             if (rank.isEmpty()) s.sendMessage(text("No catches yet. Be the first!", NamedTextColor.GRAY));
         } else {
             int every = Math.max(10, getConfig().getInt("fishing.tournament.interval-minutes", 60));
@@ -2290,7 +2649,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof FishGame) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof FishGame || e.getView().getTopInventory().getHolder() instanceof Dex || e.getView().getTopInventory().getHolder() instanceof TitleMenu) e.setCancelled(true);
     }
 
     private void tick() {
@@ -2352,6 +2711,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     @EventHandler public void onJoin(PlayerJoinEvent e) {
         Player joined = e.getPlayer();
+        applyTitle(joined);
         getServer().getScheduler().runTaskLater(this, () -> { if (joined.isOnline()) dragonReminder(joined); }, 60L);
         UUID id = e.getPlayer().getUniqueId();
         var items = pendingItems(id);
@@ -2436,7 +2796,11 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         h("job", "/job", "Open your jobs",
                 "Shows your Blacksmith and Angler levels. Blacksmith: crafting a weapon can forge it into a higher tier. Angler: better fishing results and a bigger reeling zone.", "/job", false);
         h("tournament", "/tournament", "Fishing tournament status",
-                "Shows the running fishing tournament and its top catches, or when the next one starts. The biggest fish wins fragments.", "/tournament", false);
+                "Shows the running fishing tournament and its top catches, or when the next one starts. The best score wins fragments.", "/tournament", false);
+        h("bestiary", "/bestiary", "Open the fish bestiary",
+                "Lists all 100 fish species. Species you have not caught show a hint about where to find them. Discovering species gives Angler XP and milestone rewards.", "/bestiary", false);
+        h("title", "/title", "Choose your title",
+                "Opens the title list. Titles unlock from your jobs, fishing, bestiary, boss and dragon progress. The one you equip shows next to your name in chat and the tab list.", "/title", false);
         h("help", "/wyrmfall help [topic]", "Show this help",
                 "Lists commands, or explains one command in detail. Use the topic guide for an overview of the whole plugin.", "/wyrmfall help add", false);
         h("add", "/wyrmfall add <HH:mm>", "Add a daily dragon spawn time",
@@ -2489,7 +2853,9 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Warden: the Warden is a boss with a health bar, health that scales with player power, and its own loot. A shrieker gives several escalating warnings that weaken you before it summons one, and summons have a cooldown. Once awake it rolls random events like the dragon, and below 25% health it enrages with meteors and sonic pulses.",
                     "Jobs: /job shows your Blacksmith and Angler levels. Crafting weapons raises Blacksmith, and a higher level means a better chance to forge Fine, Superior, Masterwork or Legendary weapons that hit harder.",
                     "Boss loot: totem bosses drop their own weapons with a tier and Advanced Enchantments. A bad-luck counter guarantees a Masterwork or better every few kills.",
-                    "Fishing: catching a fish starts a reeling minigame. Click when the rod is over the green zone. A tournament runs every hour and the biggest fish wins fragments."))
+                    "Fishing: catching a fish starts a reeling minigame. Click when the rod is over the green zone. A tournament runs every hour and the best score wins fragments.",
+                    "Bestiary: /bestiary lists 100 fish species. Where and when you fish decides what you can catch, and discovering species earns rewards.",
+                    "Titles: /title lets you equip a title you earned, shown next to your name in chat and the tab list."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -2519,6 +2885,15 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- commands ----------
     @Override public boolean onCommand(CommandSender s, Command c, String label, String[] args) {
+        if (c.getName().equals("bestiary")) {
+            if (!getConfig().getBoolean("fishing.enabled", true)) s.sendMessage(text("Fishing features are turned off.", NamedTextColor.GRAY));
+            else if (s instanceof Player p) openDex(p, 0);
+            return true;
+        }
+        if (c.getName().equals("title")) {
+            if (s instanceof Player p) openTitles(p);
+            return true;
+        }
         if (c.getName().equals("job")) {
             if (s instanceof Player p) openJobs(p);
             return true;

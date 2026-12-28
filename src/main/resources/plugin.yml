@@ -17,6 +17,12 @@ commands:
     aliases: [jobs]
   tournament:
     description: Fishing tournament status
+  bestiary:
+    description: Open the fish bestiary
+    aliases: [dex, fishdex]
+  title:
+    description: Choose your title
+    aliases: [titles]
   power:
     description: Show your power level
   leaderboard:
