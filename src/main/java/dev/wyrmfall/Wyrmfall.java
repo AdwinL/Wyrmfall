@@ -1516,7 +1516,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             c = c.append(r == 0 ? text(i == g.round ? "◆ " : "◇ ", i == g.round ? NamedTextColor.YELLOW : NamedTextColor.DARK_GRAY)
                     : r == 2 ? text("✖ ", NamedTextColor.RED) : text("✔ ", r == 3 ? NamedTextColor.GOLD : NamedTextColor.GREEN));
         }
-        c = c.append(text(" "));
+        c = c.append(Component.text(" "));
         int marker = (int) Math.round(g.pos), mid = g.zoneStart + g.zoneLen / 2;
         for (int i = 0; i < BAR; i++) {
             boolean zone = i >= g.zoneStart && i < g.zoneStart + g.zoneLen;
