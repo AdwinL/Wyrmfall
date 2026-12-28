@@ -215,3 +215,18 @@ titles:
   enabled: true
   in-chat: true               # shown in the player's display name
   in-tab: true
+quests:
+  enabled: true               # daily and weekly quests (set false to turn them all off)
+  goal-multiplier: 1.0        # scale every goal up or down
+  week-starts: MONDAY
+  daily:
+    count: 3                  # 1 to 4 quests per day, the same for everyone
+    fragments: 1              # Fragments of the End per quest
+    exp: 150                  # experience points per quest
+    bonus-fragments: 2        # extra for finishing every daily quest
+  weekly:
+    count: 3
+    fragments: 4
+    exp: 800
+    bonus-fragments: 3
+    bonus-dragon-fragments: 1

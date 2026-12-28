@@ -41,6 +41,7 @@ import org.bukkit.potion.PotionEffectType;
 import java.io.*;
 import java.time.*;
 import java.time.format.*;
+import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -112,6 +113,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         int dexClaimed; String title = "";
         final Map<String, double[]> dex = new HashMap<>();
         final Set<String> titlesSeen = new HashSet<>();
+        int questsDone;
+        final QuestProgress daily = new QuestProgress(), weekly = new QuestProgress();
     }
     record Power(int total, int offense, int defense, int enchants, int custom, int vanillaLevels, int customLevels) {}
     static final class Board implements InventoryHolder {
@@ -363,6 +366,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             Stats st = stat(m.getKey());
             st.name = name(m.getKey());
             st.dragonKills++;
+            Player qPl = Bukkit.getPlayer(m.getKey());
+            if (qPl != null) quest(qPl, "DRAGON", 1);
             st.damage += m.getValue();
         }
         statsDirty = true;
@@ -558,6 +563,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (hits == null || hits.isEmpty()) return;
         for (UUID id : hits.keySet()) {
             give(id, fragmentItem("end", getConfig().getInt("warden.fragments")));
+            Player wq = Bukkit.getPlayer(id);
+            if (wq != null) quest(wq, "WARDEN", 1);
             if (ThreadLocalRandom.current().nextInt(100) < getConfig().getInt("warden.dragon-fragment-chance"))
                 give(id, fragmentItem("dragon", 1));
             Stats st = stat(id);
@@ -863,6 +870,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             st.damage = sec.getDouble("damage");
             st.pity = sec.getInt("pity"); st.fishCaught = sec.getInt("caught"); st.tournamentWins = sec.getInt("wins");
             st.smithXp = sec.getInt("smith"); st.anglerXp = sec.getInt("angler"); st.biggestFish = sec.getDouble("biggest");
+            st.questsDone = sec.getInt("qdone"); loadQ(st.daily, sec, "qd"); loadQ(st.weekly, sec, "qw");
             st.dexClaimed = sec.getInt("dexclaimed"); st.title = sec.getString("title", "");
             st.titlesSeen.addAll(sec.getStringList("seen"));
             ConfigurationSection dx = sec.getConfigurationSection("dex");
@@ -879,6 +887,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             y.set(b + "totems", st.totems); y.set(b + "bosses", st.bosses); y.set(b + "damage", st.damage);
             y.set(b + "pity", st.pity); y.set(b + "caught", st.fishCaught); y.set(b + "wins", st.tournamentWins);
             y.set(b + "smith", st.smithXp); y.set(b + "angler", st.anglerXp); y.set(b + "biggest", st.biggestFish);
+            y.set(b + "qdone", st.questsDone); saveQ(y, b + "qd", st.daily); saveQ(y, b + "qw", st.weekly);
             y.set(b + "dexclaimed", st.dexClaimed); y.set(b + "title", st.title); y.set(b + "seen", new ArrayList<>(st.titlesSeen));
             st.dex.forEach((k, v) -> { y.set(b + "dex." + k + ".count", (int) v[0]); y.set(b + "dex." + k + ".best", v[1]); });
         });
@@ -889,7 +898,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     private static double value(Stats st, String cat) {
         return switch (cat) {
             case "power" -> st.power; case "dragon" -> st.dragonKills; case "damage" -> st.damage;
-            case "totems" -> st.totems; case "fish" -> st.biggestFish; case "caught" -> st.fishCaught; case "wins" -> st.tournamentWins; case "dex" -> st.dex.size(); default -> st.bosses;
+            case "totems" -> st.totems; case "fish" -> st.biggestFish; case "caught" -> st.fishCaught; case "wins" -> st.tournamentWins; case "dex" -> st.dex.size(); case "quests" -> st.questsDone; default -> st.bosses;
         };
     }
 
@@ -943,6 +952,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             Stats st = stat(n.getUniqueId());
             st.name = n.getName();
             if (en.boss) st.bosses++; else st.totems++;
+            quest(n, en.boss ? "BOSS_TOTEM" : "TOTEM_CLEAR", 1);
         }
         statsDirty = true;
     }
@@ -1330,6 +1340,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_USE, 1f, 1.4f);
         }
         gainXp(p, st, "smith", getConfig().getInt("jobs.blacksmith.xp-per-craft", 5) * (1 + tier));
+        quest(p, "CRAFT", 1);
+        if (tier > 0) quest(p, "FORGE", 1);
     }
 
     // Shift-click fires one craft event for the whole stack, so craft each weapon here and roll a tier for every one
@@ -1356,6 +1368,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             if (tier > 0) { item = applyTier(item, tier, null); forged.add(item.effectiveName()); }
             p.getInventory().addItem(item);
             gainXp(p, st, "smith", getConfig().getInt("jobs.blacksmith.xp-per-craft", 5) * (1 + tier));
+            quest(p, "CRAFT", 1);
+            if (tier > 0) quest(p, "FORGE", 1);
             crafted++;
         }
         inv.setMatrix(matrix);
@@ -1458,6 +1472,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     private List<String[]> cats() {
         List<String[]> l = new ArrayList<>(Arrays.asList(CATS));
+        if (getConfig().getBoolean("quests.enabled", true)) l.add(new String[]{"quests", "Quests Done", "WRITABLE_BOOK"});
         if (getConfig().getBoolean("fishing.enabled", true)) {
             l.add(new String[]{"fish", "Biggest Fish", "TROPICAL_FISH"});
             l.add(new String[]{"caught", "Fish Caught", "FISHING_ROD"});
@@ -1813,6 +1828,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             if (len > st.biggestFish) st.biggestFish = len;
             p.sendMessage(text("You caught a " + (size.isEmpty() ? "" : size + " ") + f.name() + "! " + len + " cm  [" + FISH_RARITIES[f.rarity()] + "]", RARITY_COLORS[f.rarity()]));
             if (isNew) discovered(p, st, f);
+            quest(p, "FISH_CATCH", 1);
+            if (f.rarity() >= 2) quest(p, "FISH_RARE", 1);
+            if (isNew) quest(p, "FISH_NEW", 1);
+            if (g.perfects > 0) quest(p, "PERFECT", g.perfects);
             bonusXp = 3 * f.rarity();
             submitTournament(p, f, len, 1 + 0.03 * g.rod.getOrDefault("anglersgrace", 0) * rodStrength());
         }
@@ -1910,6 +1929,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
             new TitleDef("mastersmith", "Master Smith", NamedTextColor.GOLD, "Reach Blacksmith level 25", false, st -> jobLevel(st.smithXp) >= 25),
             new TitleDef("veteran", "Veteran", NamedTextColor.GREEN, "Reach 150 power", false, st -> st.power >= 150),
             new TitleDef("champion", "Champion", NamedTextColor.GOLD, "Reach 300 power", false, st -> st.power >= 300),
+            new TitleDef("questmaster", "Questmaster", NamedTextColor.GOLD, "Complete 100 quests", false, st -> st.questsDone >= 100),
             new TitleDef("angler", "Angler", NamedTextColor.AQUA, "Reach Angler level 5", true, st -> jobLevel(st.anglerXp) >= 5),
             new TitleDef("masterangler", "Master Angler", NamedTextColor.DARK_AQUA, "Reach Angler level 25", true, st -> jobLevel(st.anglerXp) >= 25),
             new TitleDef("collector", "Collector", NamedTextColor.GREEN, "Discover 25 fish species", true, st -> st.dex.size() >= 25),
@@ -1999,6 +2019,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     private void submitTournament(Player p, Fish f, double len, double bonus) {
         double pts = Math.round((len / f.max() * 100 + new int[]{0, 5, 15, 30, 50}[f.rarity()]) * bonus * 10) / 10.0;
+        if (tourEnd > 0 && !tourScores.containsKey(p.getUniqueId())) quest(p, "TOURNEY", 1);
         if (tourEnd <= 0 || pts <= tourScores.getOrDefault(p.getUniqueId(), 0.0)) return;
         tourScores.put(p.getUniqueId(), pts);
         p.sendMessage(text("Tournament entry: " + f.name() + " " + len + " cm = " + pts + " points", NamedTextColor.AQUA));
@@ -2094,6 +2115,205 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------- daily and weekly quests ----------
+    static final class QuestProgress {
+        String key = ""; boolean bonus;
+        final Map<String, Integer> prog = new HashMap<>();
+        final Set<String> done = new HashSet<>();
+        void reset(String k) { key = k; bonus = false; prog.clear(); done.clear(); }
+    }
+    static final class QuestMenu implements InventoryHolder {
+        Inventory inv;
+        public Inventory getInventory() { return inv; }
+    }
+    record QType(String id, String name, String desc, Material icon, int daily, int weekly, String feature) {}
+    private static final List<QType> QTYPES = List.of(
+            new QType("TOTEM_CLEAR", "Totem Delver", "Clear cursed totems", Material.CRYING_OBSIDIAN, 1, 5, ""),
+            new QType("BOSS_TOTEM", "Boss Hunter", "Defeat boss totem bosses", Material.WITHER_SKELETON_SKULL, 1, 3, ""),
+            new QType("TOTEM_MOBS", "Thrall Slayer", "Slay totem monsters", Material.IRON_SWORD, 20, 120, ""),
+            new QType("WARDEN", "Deep Descent", "Slay the Deep Warden", Material.SCULK_SHRIEKER, 0, 1, ""),
+            new QType("DRAGON", "Wyrmfall", "Fight the Ender Dragon", Material.DRAGON_HEAD, 0, 1, ""),
+            new QType("FRAGMENTS", "Shard Seeker", "Open fragments", Material.AMETHYST_SHARD, 2, 8, ""),
+            new QType("CRAFT", "Apprentice Smith", "Craft weapons", Material.CRAFTING_TABLE, 3, 15, "jobs"),
+            new QType("FORGE", "Fine Forging", "Forge tiered weapons", Material.ANVIL, 1, 4, "jobs"),
+            new QType("FISH_CATCH", "Daily Catch", "Catch fish", Material.COD, 8, 50, "fishing"),
+            new QType("FISH_RARE", "Rare Find", "Catch Rare or better fish", Material.TROPICAL_FISH, 2, 12, "fishing"),
+            new QType("FISH_NEW", "Naturalist", "Discover new fish species", Material.BOOK, 1, 5, "fishing"),
+            new QType("PERFECT", "Steady Hands", "Land perfect reels", Material.FISHING_ROD, 3, 20, "fishing"),
+            new QType("TOURNEY", "Contender", "Enter a fishing tournament", Material.NAUTILUS_SHELL, 1, 2, "tourney"));
+
+    private boolean featureOn(String f) {
+        return switch (f) {
+            case "jobs" -> getConfig().getBoolean("jobs.enabled", true);
+            case "fishing" -> getConfig().getBoolean("fishing.enabled", true);
+            case "tourney" -> getConfig().getBoolean("fishing.enabled", true) && getConfig().getBoolean("fishing.tournament.enabled", true);
+            default -> true;
+        };
+    }
+
+    private DayOfWeek weekStart() {
+        try { return DayOfWeek.valueOf(getConfig().getString("quests.week-starts", "MONDAY").toUpperCase()); }
+        catch (IllegalArgumentException ex) { return DayOfWeek.MONDAY; }
+    }
+
+    private String periodKey(boolean weekly) {
+        LocalDate today = LocalDate.now(zone());
+        return (weekly ? today.with(TemporalAdjusters.previousOrSame(weekStart())) : today).toString();
+    }
+
+    // the same quests for everyone: the date picks them, so no storage is needed
+    private List<QType> questTypes(boolean weekly) {
+        List<QType> pool = new ArrayList<>(QTYPES.stream().filter(t -> (weekly ? t.weekly() : t.daily()) > 0 && featureOn(t.feature())).toList());
+        Collections.shuffle(pool, new Random((periodKey(weekly) + (weekly ? "w" : "d")).hashCode()));
+        int n = Math.max(1, Math.min(4, getConfig().getInt(weekly ? "quests.weekly.count" : "quests.daily.count", 3)));
+        return pool.subList(0, Math.min(n, pool.size()));
+    }
+
+    private int goalOf(QType t, boolean weekly) {
+        return (int) Math.max(1, Math.round((weekly ? t.weekly() : t.daily()) * getConfig().getDouble("quests.goal-multiplier", 1.0)));
+    }
+
+    private void rollQuests(Stats st) {
+        String d = periodKey(false), w = periodKey(true);
+        if (!d.equals(st.daily.key)) { st.daily.reset(d); statsDirty = true; }
+        if (!w.equals(st.weekly.key)) { st.weekly.reset(w); statsDirty = true; }
+    }
+
+    private void quest(Player p, String type, int amount) {
+        if (!getConfig().getBoolean("quests.enabled", true) || amount <= 0) return;
+        Stats st = stat(p.getUniqueId());
+        st.name = p.getName();
+        rollQuests(st);
+        questProgress(p, st, false, type, amount);
+        questProgress(p, st, true, type, amount);
+    }
+
+    private void questProgress(Player p, Stats st, boolean weekly, String type, int amount) {
+        QuestProgress qp = weekly ? st.weekly : st.daily;
+        for (QType t : questTypes(weekly)) {
+            if (!t.id().equals(type) || qp.done.contains(t.id())) continue;
+            int goal = goalOf(t, weekly);
+            int now = Math.min(goal, qp.prog.merge(t.id(), amount, Integer::sum));
+            qp.prog.put(t.id(), now);
+            statsDirty = true;
+            if (now >= goal) completeQuest(p, st, weekly, t, qp);
+            else if (goal > 1) p.sendActionBar(text((weekly ? "Weekly" : "Daily") + " quest: " + t.name() + " " + now + "/" + goal, weekly ? NamedTextColor.AQUA : NamedTextColor.YELLOW));
+        }
+    }
+
+    private String rewardText(boolean weekly) {
+        String per = weekly ? "quests.weekly." : "quests.daily.";
+        return "+" + getConfig().getInt(per + "fragments", 1) + " Fragment(s) of the End, +" + getConfig().getInt(per + "exp", 100) + " XP";
+    }
+
+    private void completeQuest(Player p, Stats st, boolean weekly, QType t, QuestProgress qp) {
+        qp.done.add(t.id());
+        st.questsDone++;
+        String per = weekly ? "quests.weekly." : "quests.daily.";
+        int frag = getConfig().getInt(per + "fragments", 1), exp = getConfig().getInt(per + "exp", 100);
+        if (frag > 0) give(p.getUniqueId(), fragmentItem("end", frag));
+        if (exp > 0) p.giveExp(exp);
+        p.sendMessage(text("[" + (weekly ? "Weekly" : "Daily") + " Quest] ", weekly ? NamedTextColor.AQUA : NamedTextColor.YELLOW)
+                .append(text(t.name() + " complete!  ", NamedTextColor.GREEN)).append(text(rewardText(weekly), NamedTextColor.GRAY)));
+        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1.2f);
+        if (!qp.bonus && questTypes(weekly).stream().allMatch(x -> qp.done.contains(x.id()))) {
+            qp.bonus = true;
+            int bf = getConfig().getInt(per + "bonus-fragments", 0), bd = weekly ? getConfig().getInt("quests.weekly.bonus-dragon-fragments", 0) : 0;
+            if (bf > 0) give(p.getUniqueId(), fragmentItem("end", bf));
+            if (bd > 0) give(p.getUniqueId(), fragmentItem("dragon", bd));
+            p.sendMessage(text("All " + (weekly ? "weekly" : "daily") + " quests done! Bonus: +" + bf + " Fragment(s) of the End" + (bd > 0 ? ", +" + bd + " Fragment(s) of the Dragon" : ""), NamedTextColor.GOLD));
+        }
+        statsDirty = true;
+    }
+
+    private static void saveQ(YamlConfiguration y, String base, QuestProgress q) {
+        y.set(base + ".key", q.key);
+        y.set(base + ".bonus", q.bonus);
+        y.set(base + ".done", new ArrayList<>(q.done));
+        q.prog.forEach((k, v) -> y.set(base + ".prog." + k, v));
+    }
+
+    private static void loadQ(QuestProgress q, ConfigurationSection sec, String base) {
+        q.key = sec.getString(base + ".key", "");
+        q.bonus = sec.getBoolean(base + ".bonus");
+        q.done.addAll(sec.getStringList(base + ".done"));
+        ConfigurationSection pg = sec.getConfigurationSection(base + ".prog");
+        if (pg != null) for (String k : pg.getKeys(false)) q.prog.put(k, pg.getInt(k));
+    }
+
+    private void questReminder(Player p) {
+        if (!getConfig().getBoolean("quests.enabled", true)) return;
+        Stats st = stat(p.getUniqueId());
+        rollQuests(st);
+        long left = questTypes(false).stream().filter(t -> !st.daily.done.contains(t.id())).count();
+        if (left > 0) p.sendMessage(text("You have " + left + " unfinished daily quest(s). Type /quests", NamedTextColor.YELLOW));
+    }
+
+    private String resetIn(boolean weekly) {
+        ZoneId z = zone();
+        LocalDate today = LocalDate.now(z);
+        LocalDateTime next = (weekly ? today.with(TemporalAdjusters.next(weekStart())) : today.plusDays(1)).atStartOfDay();
+        Duration d = Duration.between(LocalDateTime.now(z), next);
+        return d.toDays() > 0 ? d.toDays() + "d " + d.toHoursPart() + "h" : d.toHours() + "h " + d.toMinutesPart() + "m";
+    }
+
+    private static String progressBar(int now, int goal) {
+        int filled = Math.min(10, (int) Math.round(10.0 * now / Math.max(1, goal)));
+        return "[" + "█".repeat(filled) + "░".repeat(10 - filled) + "]";
+    }
+
+    private void openQuests(Player p) {
+        if (!getConfig().getBoolean("quests.enabled", true)) { p.sendMessage(text("Quests are turned off.", NamedTextColor.GRAY)); return; }
+        QuestMenu m = new QuestMenu();
+        m.inv = Bukkit.createInventory(m, 27, text("Quests", NamedTextColor.GOLD));
+        drawQuests(m.inv, p);
+        p.openInventory(m.inv);
+    }
+
+    private void refreshQuests() {
+        for (Player p : Bukkit.getOnlinePlayers())
+            if (p.getOpenInventory().getTopInventory().getHolder() instanceof QuestMenu m) drawQuests(m.inv, p);
+    }
+
+    private void drawQuests(Inventory inv, Player p) {
+        Stats st = stat(p.getUniqueId());
+        rollQuests(st);
+        inv.clear();
+        ItemStack pane = icon(Material.GRAY_STAINED_GLASS_PANE, Component.text(" "));
+        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+        questRow(inv, st, false, 0);
+        questRow(inv, st, true, 9);
+        inv.setItem(22, icon(Material.BOOK, text("Quests completed: " + st.questsDone, NamedTextColor.YELLOW),
+                text("Rewards are paid automatically.", NamedTextColor.GRAY)));
+    }
+
+    private void questRow(Inventory inv, Stats st, boolean weekly, int base) {
+        QuestProgress qp = weekly ? st.weekly : st.daily;
+        List<QType> list = questTypes(weekly);
+        inv.setItem(base, icon(weekly ? Material.COMPASS : Material.CLOCK, text(weekly ? "Weekly quests" : "Daily quests", weekly ? NamedTextColor.AQUA : NamedTextColor.YELLOW),
+                text("Resets in " + resetIn(weekly), NamedTextColor.GRAY)));
+        for (int i = 0; i < list.size(); i++) {
+            QType t = list.get(i);
+            int goal = goalOf(t, weekly), prog = Math.min(goal, qp.prog.getOrDefault(t.id(), 0));
+            boolean done = qp.done.contains(t.id());
+            ItemStack it = icon(t.icon(), text(t.name(), done ? NamedTextColor.GREEN : NamedTextColor.YELLOW),
+                    text(t.desc() + " (" + goal + ")", NamedTextColor.GRAY),
+                    text(progressBar(prog, goal) + " " + prog + "/" + goal, done ? NamedTextColor.GREEN : NamedTextColor.WHITE),
+                    text(done ? "Completed" : "Reward: " + rewardText(weekly), done ? NamedTextColor.GREEN : NamedTextColor.GOLD));
+            if (done) { ItemMeta mm = it.getItemMeta(); mm.setEnchantmentGlintOverride(true); it.setItemMeta(mm); }
+            inv.setItem(base + 2 + i, it);
+        }
+        String per = weekly ? "quests.weekly." : "quests.daily.";
+        int bd = weekly ? getConfig().getInt("quests.weekly.bonus-dragon-fragments", 0) : 0;
+        inv.setItem(base + 8, icon(qp.bonus ? Material.NETHER_STAR : Material.CHEST, text("All-clear bonus", qp.bonus ? NamedTextColor.GREEN : NamedTextColor.GOLD),
+                text(qp.bonus ? "Claimed" : "Finish every quest in this row", NamedTextColor.GRAY),
+                text("+" + getConfig().getInt(per + "bonus-fragments", 0) + " Fragment(s) of the End" + (bd > 0 ? ", +" + bd + " of the Dragon" : ""), NamedTextColor.YELLOW)));
+    }
+
+    @EventHandler public void onQuestClick(InventoryClickEvent e) {
+        if (e.getView().getTopInventory().getHolder() instanceof QuestMenu) e.setCancelled(true);
+    }
+
     // ---------- fragments ----------
     private ItemStack fragmentItem(String type, int amount) {
         boolean dragon = type.equals("dragon");
@@ -2176,6 +2396,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         if (rewards.isEmpty()) return;
         p.setLevel(p.getLevel() - cost);
         takeFragment(p, type);
+        quest(p, "FRAGMENTS", 1);
         List<Map<String, Object>> picks = new ArrayList<>();
         for (int i = 0; i < getConfig().getInt("fragments." + type + ".rolls"); i++) picks.add(pick(rewards));
         menu.busy = true;
@@ -2474,6 +2695,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     @EventHandler public void onTotemMobDeath(EntityDeathEvent e) {
         var pdc = e.getEntity().getPersistentDataContainer();
         if (!pdc.has(new NamespacedKey(this, "totemmob"))) return;
+        Player slayer = e.getEntity().getKiller();
+        if (slayer != null) quest(slayer, "TOTEM_MOBS", 1);
         if (pdc.has(new NamespacedKey(this, "structureboss"))) {
             e.getDrops().add(fragmentItem("end", getConfig().getInt("boss-totem.fragments")));
             bossLoot(e.getEntity());
@@ -2724,7 +2947,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     }
 
     @EventHandler public void onDrag(InventoryDragEvent e) {
-        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof Dex || e.getView().getTopInventory().getHolder() instanceof TitleMenu) e.setCancelled(true);
+        if (e.getView().getTopInventory().getHolder() instanceof Window || e.getView().getTopInventory().getHolder() instanceof Editor || e.getView().getTopInventory().getHolder() instanceof FragmentMenu || e.getView().getTopInventory().getHolder() instanceof FragEditor || e.getView().getTopInventory().getHolder() instanceof Board || e.getView().getTopInventory().getHolder() instanceof JobMenu || e.getView().getTopInventory().getHolder() instanceof Dex || e.getView().getTopInventory().getHolder() instanceof TitleMenu || e.getView().getTopInventory().getHolder() instanceof QuestMenu) e.setCancelled(true);
     }
 
     private void tick() {
@@ -2732,6 +2955,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         tickHolograms();
         tickWardens();
         tickTournament();
+        refreshQuests();
         tickStats();
         checkSchedule();
         if (timeLeft <= 0) return;
@@ -2787,7 +3011,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
     @EventHandler public void onJoin(PlayerJoinEvent e) {
         Player joined = e.getPlayer();
         applyTitle(joined);
-        getServer().getScheduler().runTaskLater(this, () -> { if (joined.isOnline()) dragonReminder(joined); }, 60L);
+        getServer().getScheduler().runTaskLater(this, () -> { if (joined.isOnline()) dragonReminder(joined); questReminder(joined); }, 60L);
         UUID id = e.getPlayer().getUniqueId();
         var items = pendingItems(id);
         if (items.isEmpty()) return;
@@ -2872,6 +3096,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Shows your Blacksmith and Angler levels. Blacksmith: crafting a weapon can forge it into a higher tier. Angler: better fishing results and a bigger reeling zone.", "/job", false);
         h("tournament", "/tournament", "Fishing tournament status",
                 "Shows the running fishing tournament and its top catches, or when the next one starts. The best score wins fragments.", "/tournament", false);
+        h("quests", "/quests", "Open your daily and weekly quests",
+                "Shows today's daily quests and this week's weekly quests, with your progress and when they reset. Rewards are paid automatically the moment you finish a quest, and finishing every quest of a set gives a bonus.", "/quests", false);
         h("bestiary", "/bestiary", "Open the fish bestiary",
                 "Lists all 100 fish species. Species you have not caught show a hint about where to find them. Discovering species gives Angler XP and milestone rewards.", "/bestiary", false);
         h("title", "/title", "Choose your title",
@@ -2898,6 +3124,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 "Lists the 5 nearest totems in your world with their coordinates and whether they are boss totems or ruin totems.", "/wyrmfall locate", true);
         h("tier", "/wyrmfall tier <0-4>", "Set the tier of your held weapon", "Sets the weapon tier of the item in your main hand for testing. 0 none, 4 Legendary.", "/wyrmfall tier 3", true);
         h("tournamentctl", "/wyrmfall tournament <start|stop>", "Start or stop a fishing tournament", "Starts a tournament right now, or stops the running one without rewards.", "/wyrmfall tournament start", true);
+        h("questreset", "/wyrmfall questreset", "Reset your own quests", "Clears your quest progress so today's and this week's quests start over. For testing.", "/wyrmfall questreset", true);
         h("give", "/wyrmfall give <end|dragon> [amount]", "Give yourself fragments", "Gives you Fragments of the End or the Dragon for testing.", "/wyrmfall give dragon 3", true);
         h("reload", "/wyrmfall reload", "Reload config.yml", "Reloads config.yml. Loot tables are saved in loot.yml and fragloot.yml and are edited in game.", "/wyrmfall reload", true);
     }
@@ -2930,7 +3157,8 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                     "Boss loot: totem bosses drop their own weapons with a tier and Advanced Enchantments. A bad-luck counter guarantees a Masterwork or better every few kills.",
                     "Fishing: catching a fish starts a reeling minigame. Right-click when the marker on the action bar is over the green zone. A tournament runs every hour and the best score wins fragments.",
                     "Bestiary: /bestiary lists 100 fish species. Where and when you fish decides what you can catch, and discovering species earns rewards.",
-                    "Titles: /title lets you equip a title you earned, shown next to your name in chat and the tab list."))
+                    "Titles: /title lets you equip a title you earned, shown next to your name in chat and the tab list.",
+                    "Quests: /quests shows 3 daily and 3 weekly quests that are the same for everyone. Rewards are paid automatically, and clearing a whole set gives a bonus."))
                 s.sendMessage(text(line, NamedTextColor.GRAY));
         } else {
             Help hp = HELP.get(topic);
@@ -2948,7 +3176,7 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
         List<String> options = new ArrayList<>();
         if (args.length == 1) {
             options.add("help");
-            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "locate", "give", "tier", "tournament", "reload"));
+            if (admin) options.addAll(List.of("add", "remove", "list", "spawn", "event", "loot", "fragloot", "totem", "bosstotem", "locate", "give", "tier", "tournament", "questreset", "reload"));
         } else if (args.length == 2 && args[0].equalsIgnoreCase("help")) {
             options.add("guide");
             HELP.forEach((k, v) -> { if (admin || !v.admin()) options.add(k); });
@@ -2960,6 +3188,10 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
 
     // ---------- commands ----------
     @Override public boolean onCommand(CommandSender s, Command c, String label, String[] args) {
+        if (c.getName().equals("quests")) {
+            if (s instanceof Player p) openQuests(p);
+            return true;
+        }
         if (c.getName().equals("bestiary")) {
             if (!getConfig().getBoolean("fishing.enabled", true)) s.sendMessage(text("Fishing features are turned off.", NamedTextColor.GRAY));
             else if (s instanceof Player p) openDex(p, 0);
@@ -3080,6 +3312,14 @@ public final class Wyrmfall extends JavaPlugin implements Listener {
                 if (args.length > 1 && args[1].equalsIgnoreCase("start")) { if (tourEnd == 0) startTournament(); }
                 else if (args.length > 1 && args[1].equalsIgnoreCase("stop")) stopTournament();
                 else return false;
+            }
+            case "questreset" -> {
+                if (s instanceof Player p) {
+                    Stats st = stat(p.getUniqueId());
+                    st.daily.reset(""); st.weekly.reset("");
+                    statsDirty = true;
+                    s.sendMessage("Your quests were reset and re-rolled.");
+                }
             }
             case "reload" -> { reloadConfig(); s.sendMessage("Config reloaded."); }
             default -> help(s, "");

@@ -23,6 +23,9 @@ commands:
   title:
     description: Choose your title
     aliases: [titles]
+  quests:
+    description: Open your daily and weekly quests
+    aliases: [quest, daily, weekly]
   power:
     description: Show your power level
   leaderboard:
